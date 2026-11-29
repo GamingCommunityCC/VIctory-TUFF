@@ -29,6 +29,8 @@ enum Act {
     FpsLine,
     Async,
     FrameGen,
+    OpenShots,
+    OpenLogs,
     /// Needs the game's own functions (being mapped).
     Soon,
     Unload,
@@ -138,7 +140,9 @@ static PAGES: [Page; 8] = [
             item("Stats panel", Act::Panel, "Frame rate, draws, GPU and memory numbers (same as F3)."),
             item("FPS line", Act::FpsLine, "The frame rate at the top of the picture."),
             item("Async compute", Act::Async, "The game's compute work beside its drawing (needs launcher option T or A)."),
-            item("Frame generation", Act::FrameGen, "Left/Right: off or 2x frames shown (live)."),
+            item("Frame generation", Act::FrameGen, "Left/Right: off or 2x frames shown (live; N/A if the run started without it ready)."),
+            item("Open screenshots folder", Act::OpenShots, "Pictures\\Swave Mod Menu in Explorer."),
+            item("Open logs folder", Act::OpenLogs, "The game's play logs (send these when reporting a problem)."),
         ],
     },
 ];
@@ -161,13 +165,12 @@ pub struct Menu {
     /// Pages opened, the main one first, with the selected item of each.
     stack: Vec<(usize, usize)>,
     state: State,
-    frame_gen: bool,
     note: Option<String>,
 }
 
 impl Menu {
     pub fn new() -> Menu {
-        Menu { stack: vec![(MAIN, 0)], state: State::default(), frame_gen: true, note: None }
+        Menu { stack: vec![(MAIN, 0)], state: State::default(), note: None }
     }
 
     fn at(&self) -> (usize, usize) {
@@ -208,10 +211,17 @@ impl Menu {
                     Effect::None
                 }
             },
-            Act::FrameGen => {
-                self.frame_gen = !self.frame_gen;
-                Effect::Send(format!("set VICTORY_MENU_FRAMEGEN {}", if self.frame_gen { 2 } else { 0 }))
-            }
+            Act::FrameGen => match self.state.frame_gen {
+                Some(per) => {
+                    let next = if per > 1 { 0 } else { 2 };
+                    self.state.frame_gen = Some(next.max(1));
+                    Effect::Send(format!("set VICTORY_MENU_FRAMEGEN {next}"))
+                }
+                None => {
+                    self.note = Some("Frame generation can't change in this run (start without option F).".into());
+                    Effect::None
+                }
+            },
             _ => Effect::None,
         }
     }
@@ -258,6 +268,18 @@ impl Menu {
                     return Effect::Send("shot".into());
                 }
                 act @ (Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen) => return self.toggle(act),
+                Act::OpenShots | Act::OpenLogs => {
+                    let (var, tail) = if items[sel].act == Act::OpenShots {
+                        ("USERPROFILE", "Pictures\\Swave Mod Menu")
+                    } else {
+                        ("LOCALAPPDATA", "victory\\logs")
+                    };
+                    if let Some(base) = std::env::var_os(var) {
+                        let path = std::path::PathBuf::from(base).join(tail);
+                        let _ = std::fs::create_dir_all(&path);
+                        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+                    }
+                }
                 Act::Soon => self.note = Some(SOON.into()),
                 Act::Unload => return Effect::Quit,
             },
@@ -280,7 +302,12 @@ impl Menu {
                         Some(on) => on_off(on),
                         None => "N/A".to_owned(),
                     },
-                    Act::FrameGen => if self.frame_gen { "< 2X >" } else { "< OFF >" }.to_owned(),
+                    Act::FrameGen => match self.state.frame_gen {
+                        Some(per) if per > 1 => format!("< {per}X >"),
+                        Some(_) => "< OFF >".to_owned(),
+                        None => "N/A".to_owned(),
+                    },
+                    Act::OpenShots | Act::OpenLogs => String::new(),
                     Act::Soon => "SOON".to_owned(),
                     Act::Shot | Act::Unload => String::new(),
                 };

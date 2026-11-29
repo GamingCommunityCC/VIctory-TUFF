@@ -681,7 +681,7 @@ impl Menu {
                 }
             };
             let open = Self::open();
-            if vk == VK_INSERT && self.trainer_unloaded {
+            if vk == VK_INSERT && (self.trainer_unloaded || super::modmenu::attached()) {
                 continue;
             }
             if matches!(vk, VK_F1 | VK_INSERT) || (open && vk == VK_ESCAPE) {

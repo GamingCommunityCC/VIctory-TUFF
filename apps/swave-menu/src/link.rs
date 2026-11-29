@@ -19,6 +19,8 @@ pub struct State {
     pub async_on: Option<bool>,
     pub panel: bool,
     pub fps_line: bool,
+    /// Frames shown per rendered one, `None`: frame generation cannot change in this run.
+    pub frame_gen: Option<u32>,
     /// The game's answer to the last command, if it was an error.
     pub error: Option<String>,
 }
@@ -29,6 +31,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     async_on: None,
     panel: false,
     fps_line: false,
+    frame_gen: None,
     error: None,
 });
 static QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -57,6 +60,7 @@ pub fn parse_status(line: &str, state: &mut State) -> bool {
             }
             Some(("panel", v)) => state.panel = v == "1",
             Some(("fpsline", v)) => state.fps_line = v == "1",
+            Some(("fg", v)) => state.frame_gen = v.parse().ok(),
             _ => {}
         }
     }

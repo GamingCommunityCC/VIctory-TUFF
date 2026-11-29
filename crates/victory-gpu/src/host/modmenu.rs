@@ -17,6 +17,14 @@ use std::sync::atomic::Ordering;
 /// The port the menu attaches to.
 pub(crate) const PORT: u16 = 47823;
 
+/// The external menu said hello: Insert is its key from then on (the built-in
+/// trainer keeps F1).
+static ATTACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn attached() -> bool {
+    ATTACHED.load(Ordering::Relaxed)
+}
+
 /// Starts the server, once (from the first title frame on).
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -59,7 +67,10 @@ fn serve(stream: TcpStream) {
 pub(crate) fn answer(line: &str) -> String {
     let mut words = line.split_whitespace();
     match (words.next(), words.next(), words.next()) {
-        (Some("hello"), ..) => format!("ok VIctory-TUFF {}", env!("CARGO_PKG_VERSION")),
+        (Some("hello"), ..) => {
+            ATTACHED.store(true, Ordering::Relaxed);
+            format!("ok VIctory-TUFF {}", env!("CARGO_PKG_VERSION"))
+        }
         (Some("status"), ..) => {
             let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
             let compute = match super::host() {
@@ -73,7 +84,8 @@ pub(crate) fn answer(line: &str) -> String {
                 _ => "none",
             };
             let (line, panel) = super::menu::shown_now();
-            format!("ok fps={fps:.1} async={compute} panel={} fpsline={}", u8::from(panel), u8::from(line))
+            let fg = if crate::streamline::framegen_live() { crate::streamline::shown_per_frame().to_string() } else { "none".to_owned() };
+            format!("ok fps={fps:.1} async={compute} panel={} fpsline={} fg={fg}", u8::from(panel), u8::from(line))
         }
         (Some("set"), Some(var), value) => {
             const LIVE: [&str; 3] = ["VICTORY_FPS_LINE", "VICTORY_PANEL", "VICTORY_MENU_FRAMEGEN"];
