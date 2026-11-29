@@ -12928,7 +12928,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let bytes = e.format == crate::pieces::R8G8B8A8_UNORM;
-        let (first, count) = match (dwords, typed, format.and_then(|f| buffer_format(f))) {
+        let (first, count) = match (dwords, typed, format.and_then(buffer_format)) {
             // Whole dwords of a float element.
             (Some(n), None, None) if !bytes && within.is_multiple_of(4) => (within / 4, n),
             // All four bytes as normalized values, or some of the first.

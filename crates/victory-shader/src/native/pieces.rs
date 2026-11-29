@@ -213,7 +213,7 @@ fn clip_distances(pos_format: u32, out_cntl: u32) -> Result<u8, Refusal> {
             "PA_CL_VS_OUT_CNTL VS_OUT_CCDIST0_VEC_ENA or _CCDIST1_VEC_ENA (bits 22-23) that disagree with CLIP_DIST_ENA",
         );
     }
-    let wanted = 4 | u32::from(vectors[0]) * 0x40 | u32::from(vectors[1]) * 0x400;
+    let wanted = 4 | (u32::from(vectors[0]) * 0x40) | (u32::from(vectors[1]) * 0x400);
     if pos_format != wanted {
         return Err("SPI_SHADER_POS_FORMAT that disagrees with PA_CL_VS_OUT_CNTL");
     }
@@ -1600,6 +1600,7 @@ mod tests {
 
     /// A 0x41 record: resource type, root type, table offset, register,
     /// stride, descriptor dwords, user-data dword, root slot.
+    #[allow(clippy::too_many_arguments)]
     fn resource(
         kind: u8,
         root: u8,
