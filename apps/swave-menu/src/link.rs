@@ -27,6 +27,20 @@ pub struct State {
     pub freeze: bool,
     /// Cash kept from dropping.
     pub money: bool,
+    /// Active trainer feature bitmask (`Feature::bit()`).
+    pub toggles: u32,
+    /// Relationship lock preset (`0..=5`).
+    pub rel_mode: u8,
+    /// Criminal profile lock preset (`0..=6`).
+    pub crim_mode: u8,
+    /// Live appearance items `(hex_id, label, worn, remembered)`.
+    pub clothes: Vec<(String, String, bool, bool)>,
+    /// Filtered vehicle list `(hex64, label)`.
+    pub vehicles: Vec<(String, String)>,
+    /// Filtered weapon list `(hex32, label)`.
+    pub weapons: Vec<(String, String)>,
+    /// Saved people `(slot_idx, label)`.
+    pub people: Vec<(usize, String)>,
     /// The game's answer to the last command, if it was an error.
     pub error: Option<String>,
 }
@@ -41,9 +55,17 @@ static STATE: Mutex<State> = Mutex::new(State {
     repeat: Vec::new(),
     freeze: false,
     money: false,
+    toggles: 1 << 11,
+    rel_mode: 0,
+    crim_mode: 0,
+    clothes: Vec::new(),
+    vehicles: Vec::new(),
+    weapons: Vec::new(),
+    people: Vec::new(),
     error: None,
 });
 static QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static LIST_WANT: Mutex<(String, String, String)> = Mutex::new((String::new(), String::new(), String::new()));
 
 pub fn state() -> State {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -52,6 +74,17 @@ pub fn state() -> State {
 /// Sends `command` as soon as the game is attached.
 pub fn send(command: String) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(command);
+}
+
+/// Sets the search filter for `clothes`, `vehicles`, or `weapons`.
+pub fn set_filter(kind: &str, filter: &str) {
+    let mut want = LIST_WANT.lock().unwrap_or_else(|e| e.into_inner());
+    match kind {
+        "clothes" => want.0 = filter.to_owned(),
+        "vehicles" => want.1 = filter.to_owned(),
+        "weapons" => want.2 = filter.to_owned(),
+        _ => {}
+    }
 }
 
 /// Parses `ok fps=.. async=.. panel=.. fpsline=..`.
@@ -73,10 +106,49 @@ pub fn parse_status(line: &str, state: &mut State) -> bool {
             Some(("freeze", v)) => state.freeze = v == "1",
             Some(("money", v)) => state.money = v == "1",
             Some(("repeat", v)) => state.repeat = v.split(',').filter_map(|n| n.parse().ok()).collect(),
+            Some(("toggles", v)) => state.toggles = u32::from_str_radix(v, 16).unwrap_or(state.toggles),
+            Some(("rel", v)) => state.rel_mode = v.parse().unwrap_or(0),
+            Some(("crim", v)) => state.crim_mode = v.parse().unwrap_or(0),
             _ => {}
         }
     }
     true
+}
+
+fn parse_clothes_list(line: &str) -> Vec<(String, String, bool, bool)> {
+    let Some(rest) = line.strip_prefix("ok") else { return Vec::new() };
+    rest.trim_start()
+        .split('\t')
+        .filter(|s| !s.is_empty())
+        .filter_map(|rec| {
+            let mut p = rec.splitn(4, '|');
+            Some((p.next()?.to_owned(), p.next()?.to_owned(), p.next()? == "1", p.next()? == "1"))
+        })
+        .collect()
+}
+
+fn parse_pair_list(line: &str) -> Vec<(String, String)> {
+    let Some(rest) = line.strip_prefix("ok") else { return Vec::new() };
+    rest.trim_start()
+        .split('\t')
+        .filter(|s| !s.is_empty())
+        .filter_map(|rec| {
+            let (id, name) = rec.split_once('|')?;
+            Some((id.to_owned(), name.to_owned()))
+        })
+        .collect()
+}
+
+fn parse_people_list(line: &str) -> Vec<(usize, String)> {
+    let Some(rest) = line.strip_prefix("ok") else { return Vec::new() };
+    rest.trim_start()
+        .split('\t')
+        .filter(|s| !s.is_empty())
+        .filter_map(|rec| {
+            let mut p = rec.splitn(3, '|');
+            Some((p.next()?.parse().ok()?, p.next()?.to_owned()))
+        })
+        .collect()
 }
 
 fn ask(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, command: &str) -> Option<String> {
@@ -118,11 +190,27 @@ pub fn start() {
                 match ask(&mut stream, &mut reader, "status") {
                     Some(line) if !failed && parse_status(&line, &mut fresh) => {
                         fresh.attached = true;
+                        let (cf, vf, wf) = LIST_WANT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let q = |kind: &str, f: &str| {
+                            if f.is_empty() { format!("list {kind}") } else { format!("list {kind} {f}") }
+                        };
+                        if let Some(l) = ask(&mut stream, &mut reader, &q("clothes", &cf)) {
+                            fresh.clothes = parse_clothes_list(&l);
+                        }
+                        if let Some(l) = ask(&mut stream, &mut reader, &q("vehicles", &vf)) {
+                            fresh.vehicles = parse_pair_list(&l);
+                        }
+                        if let Some(l) = ask(&mut stream, &mut reader, &q("weapons", &wf)) {
+                            fresh.weapons = parse_pair_list(&l);
+                        }
+                        if let Some(l) = ask(&mut stream, &mut reader, "list people") {
+                            fresh.people = parse_people_list(&l);
+                        }
                         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
                     }
                     _ => break,
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(250));
             }
             STATE.lock().unwrap_or_else(|e| e.into_inner()).attached = false;
         }

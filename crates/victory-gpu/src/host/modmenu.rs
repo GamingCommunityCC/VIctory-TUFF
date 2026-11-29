@@ -21,7 +21,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 /// The port the menu attaches to.
 pub(crate) const PORT: u16 = 47823;
@@ -60,6 +60,60 @@ pub const WEATHER_TYPES: u32 = 168;
 pub const WEATHER_KEPT: u32 = 0x0ab4_61cc;
 pub const WEATHER_FORCED: u32 = 0x0ab4_6418;
 
+/// Continuous or boolean trainer toggles managed in the title loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Feature {
+    GodMode = 0,
+    InfAmmo = 1,
+    InfStamina = 2,
+    FastRun = 3,
+    Bulletproof = 4,
+    Fireproof = 5,
+    ExplosionProof = 6,
+    NoFallDamage = 7,
+    NoRagdoll = 8,
+    Noclip = 9,
+    VehicleGod = 10,
+    VehicleEngine = 11,
+    VehiclePower = 12,
+    SlowMo = 13,
+    NoNpcs = 14,
+    SkipCheckpoint = 15,
+    RelationshipLock = 16,
+    CriminalLock = 17,
+}
+
+impl Feature {
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u8)
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "god" => Self::GodMode,
+            "infammo" => Self::InfAmmo,
+            "stamina" => Self::InfStamina,
+            "fastrun" => Self::FastRun,
+            "bulletproof" => Self::Bulletproof,
+            "fireproof" => Self::Fireproof,
+            "explosionproof" => Self::ExplosionProof,
+            "nofall" => Self::NoFallDamage,
+            "noragdoll" => Self::NoRagdoll,
+            "noclip" => Self::Noclip,
+            "vehgod" => Self::VehicleGod,
+            "vehengine" => Self::VehicleEngine,
+            "vehpower" => Self::VehiclePower,
+            "slomo" => Self::SlowMo,
+            "nonpcs" => Self::NoNpcs,
+            "skipcp" => Self::SkipCheckpoint,
+            "rellock" => Self::RelationshipLock,
+            "crimlock" => Self::CriminalLock,
+            _ => return None,
+        })
+    }
+}
+
 /// What the title's input thread does for the menu.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Job {
@@ -77,6 +131,77 @@ pub enum Job {
     StorySwitch(u32),
     /// Removes worn clothing items (`tops_only` keeps lower garments & footwear).
     ClearClothes { tops_only: bool },
+    /// Toggles a trainer feature managed by the title tick.
+    Toggle(Feature, bool),
+    /// Restores the last cleared set of clothing items.
+    RestoreClothes,
+    /// Toggles a single appearance item on or off by ID.
+    ToggleClothItem(u32),
+    /// Persists an appearance item ID as recognized clothing.
+    RememberClothItem(u32),
+    /// Switches the player ped to Mandy (fallback to model swap if unavailable in scene).
+    BecomeMandy,
+    /// Copies the nearest NPC's model and appearance into a saved person slot.
+    SaveNearestPerson,
+    /// Applies a saved person slot (`0`-based) onto the player ped.
+    ApplySavedPerson(usize),
+    /// Restores the player's own protagonist identity and look.
+    BackToYourself,
+    /// Teleports the player (or active vehicle) to the map waypoint.
+    TeleportWaypoint,
+    /// Spawns any vehicle by its 64-bit model hash.
+    SpawnVehicleHash(u64),
+    /// Repairs and cleans the current vehicle.
+    RepairVehicle,
+    /// Flips the current vehicle upright.
+    FlipVehicle,
+    /// Gives the current vehicle a forward speed boost.
+    BoostVehicle,
+    /// Gives a weapon by its 32-bit weapon hash.
+    GiveWeapon(u32),
+    /// Gives every known weapon in the weapon table.
+    GiveAllWeapons,
+    /// Removes carried weapons from the player ped.
+    RemoveAllWeapons,
+    /// Clears traffic vehicles and ambient peds around the player.
+    ClearArea,
+    /// Stops an active cutscene.
+    SkipCutscene,
+    /// Requests skipping the current mission / stage if active.
+    SkipMission,
+    /// Sets relationship lock preset (`0` off, `1..=4` levels, `5` lock current).
+    RelationshipLevel(u8),
+    /// Sets criminal profile lock preset (`0` off, `1..=5` profiles, `6` lock current).
+    CriminalLevel(u8),
+}
+
+/// Live lists published by the title thread so TCP queries stay non-blocking.
+#[derive(Clone, Debug, Default)]
+pub struct MenuSnapshot {
+    /// `(item_id, label, worn, remembered)`
+    pub clothes: Vec<(u32, String, bool, bool)>,
+    /// `(model_hash_u64, label)`
+    pub vehicles: Vec<(u64, String)>,
+    /// `(weapon_hash_u32, label)`
+    pub weapons: Vec<(u32, String)>,
+    /// `(slot_idx, label, model_hash_u64)`
+    pub people: Vec<(usize, String, u64)>,
+}
+
+static SNAPSHOT: std::sync::Mutex<MenuSnapshot> = std::sync::Mutex::new(MenuSnapshot {
+    clothes: Vec::new(),
+    vehicles: Vec::new(),
+    weapons: Vec::new(),
+    people: Vec::new(),
+});
+
+/// Bitmask of enabled [`Feature`] flags as mirrored by the menu server.
+static FEATURE_BITS: AtomicU32 = AtomicU32::new(Feature::VehicleEngine.bit());
+static REL_MODE: AtomicU8 = AtomicU8::new(0);
+static CRIM_MODE: AtomicU8 = AtomicU8::new(0);
+
+pub fn update_snapshot(snap: MenuSnapshot) {
+    *SNAPSHOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = snap;
 }
 
 const STORY_CHARACTERS: [(&str, u32); 2] = [("lucia", 0xd058_819f), ("jason", 0x072b_3ff4)];
@@ -186,7 +311,20 @@ pub(crate) fn answer(line: &str) -> String {
             let fg = if crate::streamline::framegen_live() { crate::streamline::shown_per_frame().to_string() } else { "none".to_owned() };
             let rep: Vec<String> = repeating().iter().map(u8::to_string).collect();
             let rep = if rep.is_empty() { "none".to_owned() } else { rep.join(",") };
-            format!("ok fps={fps:.1} async={compute} panel={} fpsline={} fg={fg} repeat={rep} freeze={} money={}", u8::from(panel), u8::from(line), u8::from(FROZEN.load(Ordering::Relaxed)), u8::from(MONEY_KEPT.load(Ordering::Relaxed)))
+            let toggles = FEATURE_BITS.load(Ordering::Relaxed);
+            let rel = REL_MODE.load(Ordering::Relaxed);
+            let crim = CRIM_MODE.load(Ordering::Relaxed);
+            let (cn, vn, wn, pn) = {
+                let s = SNAPSHOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (s.clothes.len(), s.vehicles.len(), s.weapons.len(), s.people.len())
+            };
+            format!(
+                "ok fps={fps:.1} async={compute} panel={} fpsline={} fg={fg} repeat={rep} freeze={} money={} toggles={toggles:x} rel={rel} crim={crim} counts={cn},{vn},{wn},{pn}",
+                u8::from(panel),
+                u8::from(line),
+                u8::from(FROZEN.load(Ordering::Relaxed)),
+                u8::from(MONEY_KEPT.load(Ordering::Relaxed)),
+            )
         }
         (Some("set"), Some(var), value) => {
             const LIVE: [&str; 3] = ["VICTORY_FPS_LINE", "VICTORY_PANEL", "VICTORY_MENU_FRAMEGEN"];
@@ -251,13 +389,32 @@ pub(crate) fn answer(line: &str) -> String {
             }
             _ => "err money set <amount>".to_owned(),
         },
+        (Some("become"), Some("mandy"), None) => {
+            ask(&[Job::BecomeMandy]);
+            "ok switching to mandy".to_owned()
+        }
+        (Some("become"), Some("self"), None) => {
+            ask(&[Job::BackToYourself]);
+            "ok restoring yourself".to_owned()
+        }
         (Some("become"), Some(name), None) => {
             let Some(&(_, id)) = STORY_CHARACTERS.iter().find(|(character, _)| *character == name) else {
-                return "err become lucia|jason".to_owned();
+                return "err become lucia|jason|mandy|self".to_owned();
             };
             ask(&[Job::StorySwitch(id)]);
             format!("ok requested story switch to {name}")
         }
+        (Some("person"), Some("save"), None) => {
+            ask(&[Job::SaveNearestPerson]);
+            "ok saving nearest person".to_owned()
+        }
+        (Some("person"), Some("apply"), Some(n)) => match n.parse::<usize>() {
+            Ok(idx) => {
+                ask(&[Job::ApplySavedPerson(idx)]);
+                format!("ok applying person {}", idx + 1)
+            }
+            Err(_) => "err person apply <index>".to_owned(),
+        },
         (Some("clothes"), Some("clear"), None) => {
             ask(&[Job::ClearClothes { tops_only: false }]);
             "ok clearing worn clothes".to_owned()
@@ -266,7 +423,166 @@ pub(crate) fn answer(line: &str) -> String {
             ask(&[Job::ClearClothes { tops_only: true }]);
             "ok clearing top clothes".to_owned()
         }
-        (Some("clothes"), ..) => "err clothes clear [tops]".to_owned(),
+        (Some("clothes"), Some("restore"), None) => {
+            ask(&[Job::RestoreClothes]);
+            "ok restoring clothes".to_owned()
+        }
+        (Some("clothes"), Some(sub @ ("toggle" | "remember")), Some(hex)) => {
+            let hex = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X")).unwrap_or(hex);
+            match u32::from_str_radix(hex, 16) {
+                Ok(id) => {
+                    let job = if sub == "toggle" { Job::ToggleClothItem(id) } else { Job::RememberClothItem(id) };
+                    ask(&[job]);
+                    format!("ok clothes {sub} {id:08x}")
+                }
+                Err(_) => format!("err clothes {sub} <hex>"),
+            }
+        }
+        (Some("clothes"), ..) => "err clothes clear [tops]|restore|toggle <hex>|remember <hex>".to_owned(),
+        (Some("feature"), Some(name), Some(on @ ("on" | "off"))) => match Feature::from_name(name) {
+            Some(feat) => {
+                let enable = on == "on";
+                if enable {
+                    FEATURE_BITS.fetch_or(feat.bit(), Ordering::Relaxed);
+                } else {
+                    FEATURE_BITS.fetch_and(!feat.bit(), Ordering::Relaxed);
+                }
+                ask(&[Job::Toggle(feat, enable)]);
+                format!("ok {name} {on}")
+            }
+            None => format!("err unknown feature: {name}"),
+        },
+        (Some("relationship"), Some(v), None) => match v.parse::<u8>() {
+            Ok(m) if m <= 5 => {
+                REL_MODE.store(m, Ordering::Relaxed);
+                ask(&[Job::RelationshipLevel(m)]);
+                format!("ok relationship {m}")
+            }
+            _ => "err relationship <0-5>".to_owned(),
+        },
+        (Some("criminal"), Some(v), None) => match v.parse::<u8>() {
+            Ok(m) if m <= 6 => {
+                CRIM_MODE.store(m, Ordering::Relaxed);
+                ask(&[Job::CriminalLevel(m)]);
+                format!("ok criminal {m}")
+            }
+            _ => "err criminal <0-6>".to_owned(),
+        },
+        (Some("tp"), Some("waypoint"), None) => {
+            ask(&[Job::TeleportWaypoint]);
+            "ok teleporting to waypoint".to_owned()
+        }
+        (Some("veh"), Some("spawn"), Some(hex)) => {
+            let hex = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X")).unwrap_or(hex);
+            match u64::from_str_radix(hex, 16) {
+                Ok(h) => {
+                    ask(&[Job::SpawnVehicleHash(h)]);
+                    format!("ok spawning vehicle {h:016x}")
+                }
+                Err(_) => "err veh spawn <hex64>".to_owned(),
+            }
+        }
+        (Some("veh"), Some("repair"), None) => {
+            ask(&[Job::RepairVehicle]);
+            "ok repairing vehicle".to_owned()
+        }
+        (Some("veh"), Some("flip"), None) => {
+            ask(&[Job::FlipVehicle]);
+            "ok flipping vehicle".to_owned()
+        }
+        (Some("veh"), Some("boost"), None) => {
+            ask(&[Job::BoostVehicle]);
+            "ok boosting vehicle".to_owned()
+        }
+        (Some("wpn"), Some("give"), Some(hex)) => {
+            let hex = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X")).unwrap_or(hex);
+            match u32::from_str_radix(hex, 16) {
+                Ok(h) => {
+                    ask(&[Job::GiveWeapon(h)]);
+                    format!("ok giving weapon {h:08x}")
+                }
+                Err(_) => "err wpn give <hex32>".to_owned(),
+            }
+        }
+        (Some("wpn"), Some("all"), None) => {
+            ask(&[Job::GiveAllWeapons]);
+            "ok giving all weapons".to_owned()
+        }
+        (Some("wpn"), Some("clear"), None) => {
+            ask(&[Job::RemoveAllWeapons]);
+            "ok removing weapons".to_owned()
+        }
+        (Some("world"), Some("clear"), None) => {
+            ask(&[Job::ClearArea]);
+            "ok clearing area".to_owned()
+        }
+        (Some("world"), Some("skipcut"), None) => {
+            ask(&[Job::SkipCutscene]);
+            "ok skipping cutscene".to_owned()
+        }
+        (Some("world"), Some("skipmission"), None) => {
+            ask(&[Job::SkipMission]);
+            "ok skipping mission".to_owned()
+        }
+        (Some("list"), Some(kind), _) => {
+            let filter = line
+                .split_whitespace()
+                .skip(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            let snap = SNAPSHOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let clean = |s: &str| s.replace(['\t', '\r', '\n', '|'], " ");
+            let entries: Vec<String> = match kind {
+                "clothes" => snap
+                    .clothes
+                    .iter()
+                    .filter(|(id, name, _, _)| {
+                        filter.is_empty()
+                            || name.to_ascii_lowercase().contains(&filter)
+                            || format!("{id:08x}").contains(&filter)
+                    })
+                    .take(120)
+                    .map(|(id, name, worn, rem)| {
+                        format!("{id:08x}|{}|{}|{}", clean(name), u8::from(*worn), u8::from(*rem))
+                    })
+                    .collect(),
+                "vehicles" => snap
+                    .vehicles
+                    .iter()
+                    .filter(|(h, name)| {
+                        filter.is_empty()
+                            || name.to_ascii_lowercase().contains(&filter)
+                            || format!("{h:016x}").contains(&filter)
+                    })
+                    .take(150)
+                    .map(|(h, name)| format!("{h:016x}|{}", clean(name)))
+                    .collect(),
+                "weapons" => snap
+                    .weapons
+                    .iter()
+                    .filter(|(h, name)| {
+                        filter.is_empty()
+                            || name.to_ascii_lowercase().contains(&filter)
+                            || format!("{h:08x}").contains(&filter)
+                    })
+                    .take(150)
+                    .map(|(h, name)| format!("{h:08x}|{}", clean(name)))
+                    .collect(),
+                "people" => snap
+                    .people
+                    .iter()
+                    .take(64)
+                    .map(|(idx, name, h)| format!("{idx}|{}|{h:016x}", clean(name)))
+                    .collect(),
+                _ => return "err list clothes|vehicles|weapons|people [filter]".to_owned(),
+            };
+            if entries.is_empty() {
+                "ok ".to_owned()
+            } else {
+                format!("ok {}", entries.join("\t"))
+            }
+        }
         (Some("possess" | "unpossess"), ..) => "err raw NPC possession disabled".to_owned(),
         (Some("weather"), Some("natural"), _) => {
             ask(&[Job::Write(WEATHER_KEPT, u32::MAX), Job::Write(WEATHER_FORCED, u32::MAX)]);
@@ -328,7 +644,7 @@ mod tests {
         take_jobs();
         assert_eq!(answer("money set 1000000"), "ok money 1000000");
         assert!(answer("money keep on").starts_with("ok"));
-        assert!(answer("status").ends_with("money=1"));
+        assert!(answer("status").contains("money=1"));
         assert_eq!(take_jobs(), vec![Job::SetMoney(1_000_000), Job::KeepMoney(true)]);
         answer("money keep off");
         assert_eq!(take_jobs(), vec![Job::KeepMoney(false)]);
@@ -338,13 +654,45 @@ mod tests {
         assert!(take_jobs().is_empty());
         assert_eq!(answer("become lucia"), "ok requested story switch to lucia");
         assert_eq!(answer("become jason"), "ok requested story switch to jason");
-        assert_eq!(take_jobs(), STORY_CHARACTERS.map(|(_, id)| Job::StorySwitch(id)));
+        assert_eq!(answer("become mandy"), "ok switching to mandy");
+        assert_eq!(answer("become self"), "ok restoring yourself");
+        assert_eq!(
+            take_jobs(),
+            vec![
+                Job::StorySwitch(STORY_CHARACTERS[0].1),
+                Job::StorySwitch(STORY_CHARACTERS[1].1),
+                Job::BecomeMandy,
+                Job::BackToYourself,
+            ]
+        );
         assert_eq!(answer("clothes clear"), "ok clearing worn clothes");
         assert_eq!(answer("clothes clear tops"), "ok clearing top clothes");
+        assert_eq!(answer("clothes restore"), "ok restoring clothes");
+        assert_eq!(answer("clothes toggle deadbeef"), "ok clothes toggle deadbeef");
+        assert_eq!(answer("clothes remember 1234abcd"), "ok clothes remember 1234abcd");
         assert!(answer("clothes bad").starts_with("err"));
         assert_eq!(
             take_jobs(),
-            vec![Job::ClearClothes { tops_only: false }, Job::ClearClothes { tops_only: true }]
+            vec![
+                Job::ClearClothes { tops_only: false },
+                Job::ClearClothes { tops_only: true },
+                Job::RestoreClothes,
+                Job::ToggleClothItem(0xdeadbeef),
+                Job::RememberClothItem(0x1234abcd),
+            ]
         );
+        assert_eq!(answer("feature god on"), "ok god on");
+        assert_eq!(answer("feature noclip on"), "ok noclip on");
+        assert!(answer("status").contains("toggles="));
+        assert_eq!(answer("tp waypoint"), "ok teleporting to waypoint");
+        assert_eq!(answer("veh repair"), "ok repairing vehicle");
+        assert_eq!(answer("veh spawn 1d2791cee56c976b"), "ok spawning vehicle 1d2791cee56c976b");
+        assert_eq!(answer("wpn give 90b5d44c"), "ok giving weapon 90b5d44c");
+        assert_eq!(answer("world clear"), "ok clearing area");
+        assert_eq!(answer("world skipcut"), "ok skipping cutscene");
+        assert_eq!(answer("relationship 3"), "ok relationship 3");
+        assert_eq!(answer("criminal 4"), "ok criminal 4");
+        assert!(answer("list vehicles").starts_with("ok "));
+        let _ = take_jobs();
     }
 }

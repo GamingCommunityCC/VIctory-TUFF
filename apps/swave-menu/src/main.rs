@@ -128,6 +128,11 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                 VK_RETURN => menu::Key::Enter,
                 VK_BACK => menu::Key::Back,
                 VK_END => menu::Key::Close,
+                0x30..=0x39 | 0x41..=0x5a if app.menu.is_searchable() => {
+                    menu::Key::Char((vk as u8 as char).to_ascii_lowercase())
+                }
+                0x20 if app.menu.is_searchable() => menu::Key::Char(' '),
+                0xbd if app.menu.is_searchable() => menu::Key::Char('_'),
                 _ => return false,
             };
             match app.menu.key(key) {

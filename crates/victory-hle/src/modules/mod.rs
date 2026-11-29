@@ -29,8 +29,13 @@ pub mod media;
 #[cfg(windows)]
 pub mod net;
 pub mod rpcrt4;
+#[cfg(windows)]
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+mod trainer;
+#[cfg(windows)]
+mod trainer_names;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
