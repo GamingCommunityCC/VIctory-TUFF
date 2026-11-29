@@ -112,6 +112,12 @@ pub(crate) fn compute_state(state: u32) -> u32 {
     state & COMPUTE_STATES
 }
 
+/// `state` without what a compute list may not name ([`compute_state`],
+/// not counted).
+pub(crate) fn compute_mask(state: u32) -> u32 {
+    state & COMPUTE_STATES
+}
+
 /// Whether a compute list may name `state` ([`COMPUTE_STATES`]; 0, common, too).
 pub(crate) fn compute_legal(state: u32) -> bool {
     state & !COMPUTE_STATES == 0
@@ -530,18 +536,44 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
     }
 }
 
-/// With [`real`]: since the last frame line, submissions on the compute
-/// queue, of them with a part on the direct queue first (prelude moves,
-/// steps on the card) and with a compare behind them; submissions of the
-/// direct queue, of them that waited for the compute queue, by [`Why`].
-static REAL: [AtomicU64; 6 + WHYS] = [const { AtomicU64::new(0) }; 6 + WHYS];
+/// With [`real`], since the last frame line: counts by the `R_` places, then
+/// the direct queue's waits for the compute queue by [`Why`] from [`R_WHY`].
+static REAL: [AtomicU64; R_WHY + WHYS] = [const { AtomicU64::new(0) }; R_WHY + WHYS];
+/// Submissions on the compute queue.
+pub(crate) const R_COMPUTE: usize = 0;
+/// Of them, with a part on the direct queue first (moves out of drawing
+/// states, steps on the card, uploads a compute list cannot make).
+pub(crate) const R_AHEAD: usize = 1;
+/// Of them, begun without waiting for everything the direct queue was given
+/// (no part there, nothing of the layer's to upload).
+pub(crate) const R_FREE: usize = 2;
+/// Of them, the title's direct lists in them too (recorded across a switch of
+/// [`active`]).
+pub(crate) const R_MIXED: usize = 3;
+/// Submissions on the direct queue.
+pub(crate) const R_DIRECT: usize = 4;
+/// Of them, waiting for the compute queue (for any reason).
+pub(crate) const R_DIRECT_WAITED: usize = 5;
+/// Waits of the direct queue for everything the compute queue was given,
+/// ahead of uploads of the layer's: in a direct submission, and of the bytes
+/// sent to copies in the card's memory (the rules in [`super::engines`]).
+pub(crate) const R_OWN_UPLOADS: usize = 6;
+pub(crate) const R_SYNC_UPLOADS: usize = 7;
+/// Waits for the other queue's last submission with uploads of the layer's:
+/// of the direct queue, of the compute queue.
+pub(crate) const R_DIRECT_READS: usize = 8;
+pub(crate) const R_COMPUTE_READS: usize = 9;
+/// The first of the [`Why`] places.
+const R_WHY: usize = 10;
 
-/// With [`real`]: places a submission sent now ([`Plan::place_at`]) on
-/// `engine`, with `value` signalled behind it there; `number`, `card`,
-/// `steps` as in [`Ask`]. For the direct queue: the compute queue's value it
-/// has to wait for first, if any.
-pub(crate) fn place_real(probe: &Probe, number: u64, card: bool, steps: bool, engine: Engine, value: u64, finished: u64) -> Option<u64> {
-    let ask = Ask {
+/// Counts `what` (an `R_` place) for the frame line.
+pub(crate) fn count(what: usize) {
+    REAL[what].fetch_add(1, Relaxed);
+}
+
+/// With [`real`]: the plan's look at a submission as an [`Ask`].
+fn ask_of<'a>(probe: &'a Probe, number: u64, card: bool, steps: bool) -> Ask<'a> {
+    Ask {
         number,
         title: probe.title.map(|t| t.0),
         holds: probe.holds,
@@ -550,42 +582,42 @@ pub(crate) fn place_real(probe: &Probe, number: u64, card: bool, steps: bool, en
         tiles: TILES.load(Relaxed) != probe.tiles,
         textures: &probe.textures,
         after: probe.title.map_or(0, |t| t.1),
-    };
-    let wait = {
-        let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
-        plan.get_or_insert_with(Plan::default).place_at(&ask, engine, value, finished)
-    };
-    match engine {
-        Engine::Compute => {
-            REAL[0].fetch_add(1, Relaxed);
-            None
-        }
-        Engine::Direct => {
-            REAL[3].fetch_add(1, Relaxed);
-            let (value, why) = wait?;
-            REAL[4].fetch_add(1, Relaxed);
-            REAL[6 + why as usize].fetch_add(1, Relaxed);
-            Some(value)
-        }
     }
 }
 
-/// With [`real`]: the compute queue was made to wait for the direct queue's
-/// `value` (all it had been given); `first`: it had a part there first;
-/// `behind`: a compare goes behind it there; `mixed`: the title's direct
-/// lists were in it too.
-pub(crate) fn compute_waited(value: u64, first: bool, behind: bool, mixed: bool) {
-    let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
-    plan.get_or_insert_with(Plan::default).waited(Engine::Compute, value);
-    drop(plan);
-    if first {
-        REAL[1].fetch_add(1, Relaxed);
+/// With [`real`]: the other queue's value a submission going to `engine` has
+/// to wait for by the plan, and why (`None`: nothing new). `number`, `card`
+/// and `steps` as in [`Ask`]; the wait is not noted until [`sent`].
+pub(crate) fn need(probe: &Probe, number: u64, card: bool, steps: bool, engine: Engine, finished: u64) -> Option<(u64, Why)> {
+    let ask = ask_of(probe, number, card, steps);
+    let plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    let q = engine as usize;
+    plan.as_ref().and_then(|p| p.need(&ask, engine, finished).filter(|&(v, _)| v > p.waited[q]))
+}
+
+/// With [`real`]: the submission went to `engine`, with `value` signalled
+/// behind it there, after its queue waited for the other's `waited` (0:
+/// none); `why`: the plan's reason, if the wait was the plan's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sent(probe: &Probe, number: u64, card: bool, steps: bool, engine: Engine, value: u64, waited: u64, why: Option<Why>, finished: u64) {
+    let ask = ask_of(probe, number, card, steps);
+    {
+        let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = plan.get_or_insert_with(Plan::default);
+        plan.waited(engine, waited);
+        plan.place_at(&ask, engine, value, finished);
     }
-    if behind {
-        REAL[2].fetch_add(1, Relaxed);
-    }
-    if mixed {
-        REAL[5].fetch_add(1, Relaxed);
+    match engine {
+        Engine::Compute => count(R_COMPUTE),
+        Engine::Direct => {
+            count(R_DIRECT);
+            if waited > 0 {
+                count(R_DIRECT_WAITED);
+            }
+            if let Some(why) = why {
+                REAL[R_WHY + why as usize].fetch_add(1, Relaxed);
+            }
+        }
     }
 }
 
@@ -686,25 +718,25 @@ pub(crate) fn ab_frame(draws: u64) {
 /// [`line`] with [`real`].
 fn real_line(frames: f64) {
     let s: Vec<f64> = REAL.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
-    let w = |why: Why| s[6 + why as usize];
+    let w = |why: Why| s[R_WHY + why as usize];
     tracing::info!(
-        "two host queues per frame (VICTORY_ASYNC_QUEUE=1): {:.1} submissions on the compute queue, {:.1} of them with a part on \
-         the direct queue first (textures moved out of drawing states, steps on the card), {:.1} with a compare behind them there, {:.1} with direct lists of the title's too; \
-         {:.1} on the direct queue, {:.1} of them waited for the compute queue: for copies in the card's memory {:.1}, steps on the \
-         card {:.1}, textures {:.1}, memory values a compute flight writes {:.1}, tile mappings {:.1}, ours {:.1}; since the \
-         start, drawing states compute lists asked for and were not given {}, depth twins they did not bring up to date {}",
-        s[0],
-        s[1],
-        s[2],
-        s[5],
-        s[3],
-        s[4],
+        "two host queues per frame (VICTORY_ASYNC_QUEUE=1): {:.1} submissions on the compute queue ({:.1} with a part on the          direct queue first, {:.1} begun without waiting for all the direct queue was given, {:.1} with direct lists of the title's          too); {:.1} on the direct queue, {:.1} of them waited for the compute queue: for copies in the card's memory {:.1}, steps          on the card {:.1}, textures {:.1}, memory values a compute flight writes {:.1}, tile mappings {:.1}, ours {:.1}; uploads of          ours behind all the other queue was given: in a direct submission {:.1}, sent to copies in the card's memory {:.1}; waits          for the other queue's last uploads: of the direct queue {:.1}, of the compute queue {:.1}; since the start, drawing states          compute lists asked for and were not given {}, depth twins they did not bring up to date {}",
+        s[R_COMPUTE],
+        s[R_AHEAD],
+        s[R_FREE],
+        s[R_MIXED],
+        s[R_DIRECT],
+        s[R_DIRECT_WAITED],
         w(Why::Card),
         w(Why::Steps),
         w(Why::Texture),
         w(Why::Value),
         w(Why::Tiles),
         w(Why::Ours),
+        s[R_OWN_UPLOADS],
+        s[R_SYNC_UPLOADS],
+        s[R_DIRECT_READS],
+        s[R_COMPUTE_READS],
         REFUSED[0].load(Relaxed),
         REFUSED[1].load(Relaxed),
     );

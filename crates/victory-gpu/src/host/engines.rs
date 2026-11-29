@@ -56,6 +56,59 @@ pub(crate) fn last(engine: usize) -> u64 {
     LAST[engine].load(Relaxed)
 }
 
+// The layer's own uploads between the two queues.
+//
+// The layer brings textures and title buffers up to date on the card when a
+// submission needs them (prelude uploads, refreshes at their place in a
+// list, the bytes sent to copies in the card's memory), not when the title
+// wrote the memory; and shaders read textures and buffers through views they
+// pick from the heap, which no plan sees. On the one queue every upload ran
+// after all that was sent before it and before all that was sent after it.
+// With two queues that is kept for uploads:
+//
+// - an upload waits for all the other queue was given, whose lists in the
+//   air may be reading what it overwrites (`last`);
+// - a submission waits for the other queue's last submission with uploads,
+//   whose results it may read through such views (`last_uploads`).
+//
+// Submissions without uploads on both sides run beside each other: the
+// title's own order between them is the title's (its fences are set when
+// what they wait for has landed; the memory values a flight in the air
+// writes are waited for by the plan, `two_queues::Plan`).
+
+/// Per queue, the number signalled behind its last submission with uploads
+/// of the layer's.
+static UPLOADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Queue `engine`'s submission signalled `value` had uploads of the layer's.
+pub(crate) fn uploaded(engine: usize, value: u64) {
+    UPLOADS[engine].fetch_max(value, Relaxed);
+}
+
+/// The number signalled behind queue `engine`'s last submission with uploads
+/// of the layer's (0: none).
+pub(crate) fn last_uploads(engine: usize) -> u64 {
+    UPLOADS[engine].load(Relaxed)
+}
+
+/// Per queue, the highest number of the other queue's fence it waits behind.
+static WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Makes `queue` (queue `waiter`'s) wait for `fence` (the other queue's) to
+/// reach `value`, unless it waits behind that already; whether it was made to.
+///
+/// # Safety
+/// Under the submission lock: the queues' order is the calls' order.
+pub(crate) unsafe fn wait(queue: &ID3D12CommandQueue, waiter: usize, fence: &ID3D12Fence, value: u64) -> windows::core::Result<bool> {
+    if value == 0 || value <= WAITED[waiter].load(Relaxed) {
+        return Ok(false);
+    }
+    // SAFETY: a queue and a fence of ours.
+    unsafe { queue.Wait(fence, value)? };
+    WAITED[waiter].store(value, Relaxed);
+    Ok(true)
+}
+
 /// What [`completed`] decides from the fences' values `done` (direct,
 /// compute): drops what they reached from `pending`, and gives the highest
 /// number up to which every signalled number has been reached.

@@ -1150,6 +1150,7 @@ impl Host {
 
     /// `value` was signalled on the host's fence by the direct queue (kept
     /// for [`Host::completed`] with a compute queue).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) fn direct_signaled(&self, value: u64) {
         if self.compute.is_some() {
             engines::signaled(engines::DIRECT, value);
@@ -2332,6 +2333,9 @@ struct CardWork {
     /// After them, in the same submission: the compare of the declared
     /// ranges with their bytes from before. As `sync`.
     check: Vec<Prelude>,
+    /// The same as compute lists, for a submission on the compute queue
+    /// (`two_queues::real`): its compare runs there, behind it.
+    check_compute: Vec<Prelude>,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     root: ID3D12RootSignature,
@@ -2556,6 +2560,9 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// Bytes were sent up to copies in the card's memory ahead of it (on the
+    /// direct queue): an upload of the layer's (`engines`).
+    synced: bool,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2970,6 +2977,19 @@ fn late_writes() -> bool {
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+
+/// What the order between the two queues needs to know of a submission
+/// ([`two_queues::real`]): the plan's look at it ([`two_queues::probe`]),
+/// whether it has steps on the card and copies in the card's memory, its
+/// uploads of ours on the direct queue and on the compute queue, and whether
+/// bytes were sent to copies in the card's memory for it (`engines`).
+struct Sending {
+    probe: Option<two_queues::Probe>,
+    steps: bool,
+    card: bool,
+    uploaded: [bool; 2],
+    synced: bool,
+}
 
 /// A submission's lists in the order they run, by queue
 /// ([`two_queues::real`]): runs of lists for one queue each (whether the
@@ -4689,6 +4709,7 @@ impl Host {
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],
+                check_compute: Vec::new(),
                 fetch: list()?,
                 root,
                 pso,
@@ -4712,7 +4733,7 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool, compute: bool) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -4854,6 +4875,13 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    // An upload of ours: behind all the compute queue was
+                    // given, whose lists may read these copies (`engines`).
+                    if let Some(c) = &self.compute
+                        && engines::wait(&self.queue, engines::DIRECT, &c.fence, engines::last(engines::COMPUTE))?
+                    {
+                        two_queues::count(two_queues::R_SYNC_UPLOADS);
+                    }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -4864,10 +4892,12 @@ impl Host {
             used.push((false, sync));
         }
         drop(order);
+        let synced = used.iter().any(|(check, _)| !check);
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            synced,
             lists: used,
             sent_as,
             looks,
@@ -4924,7 +4954,12 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
+            let check = if compute {
+                work.check_compute.pop().or_else(|| self.make_prelude_of(D3D12_COMMAND_LIST_TYPE_COMPUTE))
+            } else {
+                work.check.pop().or_else(|| self.make_prelude())
+            };
+            let Some(check) = check else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -5000,7 +5035,13 @@ impl Host {
             return;
         };
         for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+            // SAFETY: a plain query.
+            let compute = unsafe { list.1.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            match (check, compute) {
+                (true, true) => work.check_compute.push(list),
+                (true, false) => work.check.push(list),
+                (false, _) => work.sync.push(list),
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -5931,13 +5972,14 @@ impl Host {
     }
 
     /// Sends the prepared submission number `number` and signals behind it;
-    /// `*submitted` is then the last value signalled. `real`: with
-    /// [`two_queues::real`] the plan's look at it ([`two_queues::probe`]),
-    /// whether it has steps on the card and copies in the card's memory.
+    /// `*submitted` is then the last value signalled. `sending`: what the
+    /// order between the two queues needs to know of it ([`Sending`]).
     ///
     /// Without `segments`: `lists` on the direct queue, in calls cut at
-    /// `cuts`, after a wait for the compute queue where the plan finds one.
-    /// With them (a submission with compute lists; `mixed`: with direct
+    /// `cuts`. With a compute queue first a wait for it where the plan finds
+    /// a reason, for its last uploads (this one may read them), and if this
+    /// one has uploads of ours for all it was given (`engines`). With
+    /// `segments` (a submission with compute lists; `mixed`: with direct
     /// lists of the title's too) [`Host::send_segments`].
     ///
     /// # Safety
@@ -5946,30 +5988,53 @@ impl Host {
         &self,
         submitted: &mut u64,
         number: u64,
-        real: &(Option<two_queues::Probe>, bool, bool),
+        sending: &Sending,
         lists: &[Option<ID3D12CommandList>],
         cuts: &[usize],
         segments: Option<(&Segments, bool)>,
     ) -> windows::core::Result<()> {
-        let (probe, steps, card) = real;
         let finished = FINISHED.load(Ordering::Acquire);
-        if let (Some(c), Some((segments, mixed))) = (&self.compute, segments) {
+        let Some(c) = &self.compute else {
+            *submitted += 1;
+            // SAFETY: as the caller says; our queue and fence.
+            unsafe {
+                execute_cut(&self.queue, lists, cuts);
+                self.queue.Signal(&self.fence, *submitted)?;
+            }
+            return Ok(());
+        };
+        if let Some((segments, mixed)) = segments {
             // SAFETY: as the caller says.
-            return unsafe { self.send_segments(c, submitted, number, real, segments, mixed, finished) };
+            return unsafe { self.send_segments(c, submitted, number, sending, segments, mixed, finished) };
         }
         *submitted += 1;
         let value = *submitted;
-        if let (Some(c), Some(probe)) = (&self.compute, probe)
-            && let Some(wait) = two_queues::place_real(probe, number, *card, *steps, two_queues::Engine::Direct, value, finished)
-        {
-            // SAFETY: our queue and the compute queue's fence.
-            unsafe { self.queue.Wait(&c.fence, wait)? };
+        let uploads = sending.uploaded[engines::DIRECT] || sending.synced;
+        let plan = sending.probe.as_ref().and_then(|p| {
+            two_queues::need(p, number, sending.card, sending.steps, two_queues::Engine::Direct, finished)
+        });
+        let reads = engines::last_uploads(engines::COMPUTE);
+        let writes = if uploads { engines::last(engines::COMPUTE) } else { 0 };
+        let target = plan.map_or(0, |p| p.0).max(reads).max(writes);
+        // SAFETY: under the submission lock; our queue, the compute queue's fence.
+        let waited = unsafe { engines::wait(&self.queue, engines::DIRECT, &c.fence, target)? };
+        let why = plan.filter(|p| waited && p.0 == target).map(|p| p.1);
+        if waited && why.is_none() {
+            two_queues::count(if writes == target { two_queues::R_OWN_UPLOADS } else { two_queues::R_DIRECT_READS });
         }
-        // SAFETY: as the caller says.
-        unsafe { execute_cut(&self.queue, lists, cuts) };
-        // SAFETY: our queue and fence.
-        unsafe { self.queue.Signal(&self.fence, value)? };
-        self.direct_signaled(value);
+        // SAFETY: as the caller says; our queue and fence.
+        unsafe {
+            execute_cut(&self.queue, lists, cuts);
+            self.queue.Signal(&self.fence, value)?;
+        }
+        engines::signaled(engines::DIRECT, value);
+        if uploads {
+            engines::uploaded(engines::DIRECT, value);
+        }
+        if let Some(probe) = &sending.probe {
+            let waited = if waited { target } else { 0 };
+            two_queues::sent(probe, number, sending.card, sending.steps, two_queues::Engine::Direct, value, waited, why, finished);
+        }
         Ok(())
     }
 
@@ -5977,15 +6042,20 @@ impl Host {
     /// segments in order, each on its queue, each after the signal behind
     /// the one before it where that was the other queue's. Besides:
     ///
-    /// - the compute queue begins behind everything sent to the direct
-    ///   queue so far, by any path of ours (uploads, tile mappings, copies
-    ///   in the card's memory): the direct queue's signal before its first
-    ///   segment there (a direct segment ahead gives one);
-    /// - the direct queue's first segment comes behind everything sent to
-    ///   the compute queue so far if it has the steps given to the card
-    ///   (they read what every submission before wrote) or the title's own
-    ///   direct lists (`mixed`, the few lists recorded across a switch of
-    ///   `two_queues::active`: not planned, kept in the one order).
+    /// - a part on the direct queue ahead of the compute lists (moves out of
+    ///   drawing states, steps given to the card, uploads a compute list
+    ///   cannot make) runs behind the compute queue's last uploads, and
+    ///   behind all the compute queue was given if it has the steps (they
+    ///   read what every submission before wrote), uploads of ours, or the
+    ///   title's direct lists (`mixed`: the few recorded across a switch of
+    ///   `two_queues::active`, kept in the one order);
+    /// - the compute lists begin behind that part, which comes behind all
+    ///   the direct queue was given; without one, behind a signal of the
+    ///   direct queue after all it was given if they have uploads of ours or
+    ///   bytes were sent to copies in the card's memory for them (on the
+    ///   direct queue); else only behind what the plan finds and the direct
+    ///   queue's last uploads (`engines`): beside the direct queue's work;
+    /// - their compare runs behind them on the compute queue.
     ///
     /// # Safety
     /// Closed lists of the queues' types.
@@ -5995,44 +6065,74 @@ impl Host {
         c: &engines::Compute,
         submitted: &mut u64,
         number: u64,
-        (probe, steps, card): &(Option<two_queues::Probe>, bool, bool),
+        sending: &Sending,
         segments: &Segments,
         mixed: bool,
         finished: u64,
     ) -> windows::core::Result<()> {
         let segs = &segments.segs;
         let fence_of = |compute: bool| if compute { &c.fence } else { &self.fence };
+        let engine_of = |compute: bool| if compute { engines::COMPUTE } else { engines::DIRECT };
+        let ahead = segs.first().is_some_and(|s| !s.0);
+        let compute_uploads = sending.uploaded[engines::COMPUTE];
+        let direct_uploads = sending.uploaded[engines::DIRECT] || sending.steps;
         // The queue and value of the signal behind the segment before.
         let mut before: Option<(bool, u64)> = None;
         let mut compute_value = 0;
-        let mut waited_direct = 0;
-        let mut direct_seen = false;
+        let mut direct_value = 0;
+        let mut waited_for = 0;
+        let mut first_direct = true;
+        let mut first_compute = true;
         for (i, (compute, lists, cuts)) in segs.iter().enumerate() {
             let compute = *compute;
             let queue = if compute { &c.queue } else { &self.queue };
-            // SAFETY: our queues and fences; closed lists of their types.
+            // SAFETY: under the submission lock; our queues and fences;
+            // closed lists of their types.
             unsafe {
-                if compute && before.is_none() {
-                    // Everything the direct queue was given first.
-                    *submitted += 1;
-                    self.queue.Signal(&self.fence, *submitted)?;
-                    engines::signaled(engines::DIRECT, *submitted);
-                    before = Some((false, *submitted));
+                if !compute && first_direct {
+                    first_direct = false;
+                    let mut target = engines::last_uploads(engines::COMPUTE);
+                    if direct_uploads || mixed {
+                        target = target.max(engines::last(engines::COMPUTE));
+                    }
+                    if engines::wait(&self.queue, engines::DIRECT, &c.fence, target)? && direct_uploads {
+                        two_queues::count(two_queues::R_OWN_UPLOADS);
+                    }
                 }
-                if !compute && !direct_seen {
-                    direct_seen = true;
-                    let last = engines::last(engines::COMPUTE);
-                    if (*steps || mixed) && last > 0 && before.is_none_or(|(on, _)| !on) {
-                        self.queue.Wait(&c.fence, last)?;
+                if compute && first_compute {
+                    first_compute = false;
+                    if before.is_none() {
+                        if compute_uploads || sending.synced || mixed {
+                            // Everything the direct queue was given first.
+                            *submitted += 1;
+                            self.queue.Signal(&self.fence, *submitted)?;
+                            engines::signaled(engines::DIRECT, *submitted);
+                            before = Some((false, *submitted));
+                            direct_value = *submitted;
+                        } else {
+                            // Beside the direct queue: behind what the plan
+                            // finds and its last uploads alone.
+                            let plan = sending.probe.as_ref().and_then(|p| {
+                                two_queues::need(p, number, sending.card, sending.steps, two_queues::Engine::Compute, finished)
+                            });
+                            let reads = engines::last_uploads(engines::DIRECT);
+                            let target = plan.map_or(0, |p| p.0).max(reads);
+                            if engines::wait(&c.queue, engines::COMPUTE, &self.fence, target)? {
+                                waited_for = target;
+                                if plan.is_none_or(|p| p.0 < target) {
+                                    two_queues::count(two_queues::R_COMPUTE_READS);
+                                }
+                            }
+                            two_queues::count(two_queues::R_FREE);
+                        }
                     }
                 }
                 if let Some((on, value)) = before
                     && on != compute
+                    && engines::wait(queue, engine_of(compute), fence_of(on), value)?
+                    && compute
                 {
-                    queue.Wait(fence_of(on), value)?;
-                    if compute {
-                        waited_direct = value;
-                    }
+                    waited_for = waited_for.max(value);
                 }
                 execute_cut(queue, lists, cuts);
                 // A signal where the next segment is the other queue's, and
@@ -6040,20 +6140,31 @@ impl Host {
                 if segs.get(i + 1).is_none_or(|next| next.0 != compute) {
                     *submitted += 1;
                     queue.Signal(fence_of(compute), *submitted)?;
-                    engines::signaled(if compute { engines::COMPUTE } else { engines::DIRECT }, *submitted);
+                    engines::signaled(engine_of(compute), *submitted);
                     before = Some((compute, *submitted));
                     if compute {
                         compute_value = *submitted;
+                    } else {
+                        direct_value = *submitted;
                     }
                 }
             }
         }
-        if let Some(probe) = probe {
-            two_queues::place_real(probe, number, *card, *steps, two_queues::Engine::Compute, compute_value, finished);
+        if compute_uploads {
+            engines::uploaded(engines::COMPUTE, compute_value);
         }
-        let first = segs.first().is_some_and(|s| !s.0);
-        let behind = segs.last().is_some_and(|s| !s.0);
-        two_queues::compute_waited(waited_direct, first, behind, mixed);
+        if direct_uploads || sending.synced {
+            engines::uploaded(engines::DIRECT, direct_value);
+        }
+        if ahead {
+            two_queues::count(two_queues::R_AHEAD);
+        }
+        if mixed {
+            two_queues::count(two_queues::R_MIXED);
+        }
+        if let Some(probe) = &sending.probe {
+            two_queues::sent(probe, number, sending.card, sending.steps, two_queues::Engine::Compute, compute_value, waited_for, None, finished);
+        }
         Ok(())
     }
 
@@ -6257,13 +6368,21 @@ impl Host {
         let mut segments = Segments::default();
         // Of compute lists alone: their direct part, all ahead of them.
         let mut ahead: Vec<Option<ID3D12CommandList>> = Vec::new();
+        // Uploads of ours on the direct queue and on the compute queue
+        // (`engines`): prelude uploads, textures refreshed in a list.
+        let mut uploaded = [false; 2];
         for (n, list) in runs.iter().enumerate() {
+            let refreshes = !list.deferred().textures.is_empty();
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            let [first, second] = list.preludes(&uploads);
+            let ([first, second], parts_upload) = list.preludes(&uploads);
             let this = list.list.cast().ok();
+            // Where the list runs, and with it its refreshes.
+            let on = usize::from(compute_route && list.compute);
+            uploaded[0] |= parts_upload[0];
+            uploaded[on] |= parts_upload[1] || refreshes;
             if !compute_route {
                 lists.extend([first, second, this].into_iter().flatten().map(Some));
                 continue;
@@ -6281,8 +6400,9 @@ impl Host {
             } else if !list.compute {
                 ahead.extend([first, second, this].into_iter().flatten().map(Some));
             } else {
-                // (The moves out of drawing states are of textures no list
-                // of the submission named before: all of them go ahead.)
+                // (The moves out of drawing states, and the uploads that go
+                // with them, are of textures no list of the submission named
+                // before: all of them go ahead.)
                 ahead.extend(first.map(Some));
                 for l in [second, this].into_iter().flatten() {
                     segments.put(true, l);
@@ -6326,7 +6446,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let card = self.card_before(&declared, &picked, flown);
+        let card = self.card_before(&declared, &picked, flown, compute_route);
         // (With the queue itself the plan is made as the submission goes.)
         let probe = match probe {
             Some(probe) if !two_queues::real() => {
@@ -6343,10 +6463,12 @@ impl Host {
         }
         // The compare, behind the lists: on the direct queue, behind the
         // compute queue's part.
+        // The compare, behind the lists: of a submission with compute lists a
+        // compute list (`card_before`), on the compute queue behind them.
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             if compute_route {
                 segments.begin_run(false);
-                segments.put(false, check);
+                segments.put(true, check);
             } else {
                 lists.push(Some(check));
             }
@@ -6376,7 +6498,13 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
-        let real = (probe, own.is_some(), card.is_some());
+        let to_queues = Sending {
+            probe,
+            steps: own.is_some(),
+            card: card.is_some(),
+            uploaded,
+            synced: card.as_ref().is_some_and(|c| c.synced),
+        };
         if late {
             #[cfg(feature = "diagnostics")]
             if !compute_route && let Some([front, behind]) = self.span_lists() {
@@ -6387,7 +6515,7 @@ impl Host {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fences are ours.
             let signalled = unsafe {
-                self.send(&mut submitted, this_submission, &real, &lists, &cuts, compute_route.then_some((&segments, mixed)))
+                self.send(&mut submitted, this_submission, &to_queues, &lists, &cuts, compute_route.then_some((&segments, mixed)))
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -6442,7 +6570,7 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 let sent =
-                    self.send(&mut submitted, this_submission, &real, group, &[], compute_route.then_some((&segments, mixed)));
+                    self.send(&mut submitted, this_submission, &to_queues, group, &[], compute_route.then_some((&segments, mixed)));
                 self.card_sent();
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -7161,6 +7289,12 @@ impl HostList {
     /// ([`two_queues::compute_state`]), without what a compute list may
     /// not name; else as it is.
     pub(crate) fn named(&self, state: u32) -> u32 {
+        if self.compute { two_queues::compute_mask(state) } else { state }
+    }
+
+    /// [`HostList::named`] where the list asks for the state (a drawing
+    /// state a compute list asks for is counted, [`two_queues::compute_state`]).
+    fn asked(&self, state: u32) -> u32 {
         if self.compute { two_queues::compute_state(state) } else { state }
     }
 
@@ -7177,7 +7311,7 @@ impl HostList {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
-        let wanted = self.named(legal_for(copy.flags(), wanted));
+        let wanted = self.asked(legal_for(copy.flags(), wanted));
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -7200,7 +7334,7 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let wanted = self.named(legal_for(copy.flags(), wanted));
+        let wanted = self.asked(legal_for(copy.flags(), wanted));
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
@@ -7443,8 +7577,9 @@ impl HostList {
     /// ([`HostList::compute`]) has in the first, for the direct queue ahead
     /// of the submission, the moves out of states a compute list may not
     /// name ([`two_queues::compute_legal`]), and the rest in the second,
-    /// just before it on the compute queue.
-    fn preludes(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> [Option<ID3D12CommandList>; 2] {
+    /// just before it on the compute queue. With them: whether each has
+    /// uploads.
+    fn preludes(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> ([Option<ID3D12CommandList>; 2], [bool; 2]) {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7504,16 +7639,25 @@ impl HostList {
         }
         // The uploads decided at submission: each host copy to the copy
         // destination state, and from there to the state the list starts
-        // with (back to its real state if the list does not use it).
-        let mut aliasing = Vec::new();
-        for (upload, first_upload) in uploads {
+        // with (back to its real state if the list does not use it). An
+        // upload is one part's whole: of a compute list the second's if a
+        // compute list may make both moves, else the first's, ahead of the
+        // list on the direct queue (never its moves on one queue and its
+        // copy on the other).
+        let mut aliasing: [Vec<D3D12_RESOURCE_BARRIER>; 2] = Default::default();
+        let mut ups: [Vec<&(crate::texture::PreludeUpload, bool)>; 2] = Default::default();
+        for up in uploads {
+            let (upload, first_upload) = up;
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
+            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+            let back = (!states.contains_key(&key)).then_some(real);
+            let at = part(real, COPY_DEST) & back.map_or(1, |real| part(COPY_DEST, real));
             // A texture cut from a block may lie where another did: what the
             // card holds of that one is done with before the first upload
             // into this one.
             if crate::pool::on() && *first_upload {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
+                aliasing[at].push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -7525,13 +7669,13 @@ impl HostList {
                     },
                 });
             }
-            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
             if real != COPY_DEST {
-                to_copy[part(real, COPY_DEST)].push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
-                if !states.contains_key(&key) {
-                    barriers[part(COPY_DEST, real)].push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                to_copy[at].push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                if let Some(real) = back {
+                    barriers[at].push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
                 }
             }
+            ups[at].push(up);
             copying.insert(key, COPY_DEST);
         }
         for (key, (first, last, copy)) in states.iter() {
@@ -7542,16 +7686,12 @@ impl HostList {
             }
         }
         drop(states);
-        // What each part records: the direct list's all in the first; a
-        // compute list's uploads in the second (the aliasing with them, and
-        // ahead of the first's moves of textures to the copy state too).
-        let uploads_in = usize::from(self.compute);
+        // What each part records (a direct list's all in the first).
         let mut out: [Option<ID3D12CommandList>; 2] = [None, None];
         for (at, slot) in out.iter_mut().enumerate() {
             let copies: &[_] = if at == 0 { &syncs } else { &[] };
-            let ups: &[_] = if at == uploads_in { uploads } else { &[] };
             let moves = !to_copy[at].is_empty() || !barriers[at].is_empty();
-            if !moves && copies.is_empty() && ups.is_empty() {
+            if !moves && copies.is_empty() && ups[at].is_empty() {
                 continue;
             }
             let lists = if at == 0 { &self.prelude } else { &self.prelude_compute };
@@ -7565,14 +7705,13 @@ impl HostList {
             else {
                 fail(format_args!("no host list for a state prelude"));
             };
-            let alias = !aliasing.is_empty() && (at == uploads_in || !to_copy[at].is_empty());
             // SAFETY: the prelude is not executing (every submission is
             // waited for); the textures are live.
             let recorded = unsafe {
                 allocator.Reset().and_then(|()| {
                     list.Reset(allocator, None)?;
-                    if alias {
-                        list.ResourceBarrier(&aliasing);
+                    if !aliasing[at].is_empty() {
+                        list.ResourceBarrier(&aliasing[at]);
                     }
                     if !to_copy[at].is_empty() {
                         list.ResourceBarrier(&to_copy[at]);
@@ -7580,7 +7719,7 @@ impl HostList {
                     for (depth, twin, colour) in copies {
                         record_twin_copy(list, &depth.texture, twin, *colour);
                     }
-                    for (upload, _) in ups {
+                    for (upload, _) in &ups[at] {
                         upload.record(list);
                     }
                     if !barriers[at].is_empty() {
@@ -7594,7 +7733,7 @@ impl HostList {
             }
             *slot = list.cast().ok();
         }
-        out
+        (out, [!ups[0].is_empty(), !ups[1].is_empty()])
     }
 
     /// Notes what the command about to be recorded does, as a marker
