@@ -65,6 +65,13 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Keeps the reflections of the frames before (`CS_UpdateHistory`, packed
+    /// like the diffuse light). Without rays they hold the miss colour (sky)
+    /// on every glossy texel: white sheen on floors and glowing eyes.
+    Reflect,
+    /// Filters the light of transparent surfaces and particles, a volume
+    /// before the eye (`CS_SpatialFilterAlpha`, the last program that writes it).
+    Alpha,
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
@@ -79,6 +86,10 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_UpdateHistory") {
+        Some(Role::Reflect)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -99,9 +110,16 @@ fn is_miss(container: &[u8]) -> bool {
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
+/// Where the scene's stencil plane usually sits in `CS_ScreenProbes_TemporalResolve`.
+pub(crate) const STENCIL: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where `CS_UpdateHistory` keeps the reflections (R32_UINT of R9G9B9E5).
+pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+/// Where `CS_SpatialFilterAlpha` writes the light of transparent surfaces and
+/// particles (a 3D volume of R11G11B10_FLOAT).
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -132,10 +150,19 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
-/// Whether a stand-in is on (for the diffuse light or for reflections):
-/// set, and the title's rays find nothing.
-pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+/// Whether a stand-in is on for `role`: its switch is set, and the title's
+/// rays find nothing.
+pub(crate) fn on(role: Role) -> bool {
+    if crate::pipeline::builder_runs() {
+        return false;
+    }
+    match role {
+        Role::Miss => specular().is_some(),
+        Role::Reflect => reflect_most() > 0.0,
+        Role::Alpha => set() != Set::Off && alpha() > 0.0,
+        Role::Radiance => set() != Set::Off || specular().is_some() || reflect_most() > 0.0,
+        Role::Resolve | Role::Air => set() != Set::Off,
+    }
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -187,8 +214,85 @@ fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+        parse_positive_f32(&set)
     })
+}
+
+fn parse_positive_f32(set: &str) -> f32 {
+    set.trim()
+        .parse()
+        .ok()
+        .filter(|v: &f32| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+/// The brightest a reflection may be after `CS_UpdateHistory`, as a multiple of
+/// the light around (`VICTORY_REFLECT_MOST=<multiple>`; unset or 0: reflections
+/// as the title left them). Soft-compresses luminance above half the cap and
+/// tames saturated sky-miss colours indoors.
+fn reflect_most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_REFLECT_MOST").unwrap_or_default();
+        parse_positive_f32(&set)
+    })
+}
+
+/// `VICTORY_REFLECT_INTERIOR_ONLY=1` (default on when `VICTORY_REFLECT_MOST`
+/// is enabled; `0`/`off`/`false` disables): [`guard_reflect`] only applies
+/// its luminance cap and sky-miss taming inside rooms (stencil interior bit 3).
+/// Outdoors only NaN/Inf and extreme >64 fireflies are scrubbed so wet
+/// surfaces, rain, foliage, ocean, and cars keep full vibrant colour.
+fn reflect_interior_only() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| {
+        resolve_reflect_interior_only(std::env::var("VICTORY_REFLECT_INTERIOR_ONLY").ok().as_deref())
+    })
+}
+
+fn resolve_reflect_interior_only(set: Option<&str>) -> bool {
+    match set {
+        None => true,
+        Some(s) => !matches!(s.trim(), "" | "0" | "off" | "false"),
+    }
+}
+
+/// The least diffuse light the estimate gives
+/// (`VICTORY_AMBIENT_FLOOR=<level>`, with `VICTORY_AMBIENT` set; unset or 0:
+/// no floor), a warm fill shaded in creases as the constant stand-in is.
+/// Lifts pure-black unlit indoor floors without blowing out lit interiors.
+fn floor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default();
+        let v = parse_positive_f32(&set);
+        if v > 0.0 {
+            tracing::info!(floor = v, "the stand-in's estimate is held at least at a fill (VICTORY_AMBIENT_FLOOR)");
+        }
+        v
+    })
+}
+
+/// The most light transparent surfaces and particles get from around them
+/// after `CS_SpatialFilterAlpha`, as a multiple of the light around
+/// (`VICTORY_AMBIENT_ALPHA=<multiple>`; unset or 0: what the title has).
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_default();
+        parse_positive_f32(&set)
+    })
+}
+
+/// Smooth soft-knee curve: `has` linearly up to `0.5 * cap`, then smoothly
+/// approaches `cap` without exceeding it.
+#[cfg(test)]
+fn soft_bound(has: f32, cap: f32) -> f32 {
+    let knee = 0.5 * cap;
+    if has <= knee || cap <= 0.0 {
+        return has.min(cap.max(0.0));
+    }
+    knee + (cap - knee) * (1.0 - (-(has - knee) / (cap - knee)).exp())
 }
 
 /// Strength and radius of the creases' shade.
@@ -207,7 +311,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(SRV(t1))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -217,6 +321,8 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    float reflect_most; float lowest; float reflect_interior_only; float has_stencil;
+    uint stencil_width; uint stencil_height;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -231,7 +337,18 @@ Texture2D<float> depth : register(t0);
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
+// The scene's stencil plane (the title's view of plane 1): bit 3 "inside a
+// room" in its second channel.
+Texture2D<uint2> stencil : register(t1);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// Smooth soft-knee bound: `has` itself up to half of `cap`, then towards
+// `cap` with matching slope at the knee.
+float soft_bound(float has, float cap) {
+    float knee = 0.5 * cap;
+    if (has <= knee || cap <= 0.0) return min(has, max(cap, 0.0));
+    return knee + (cap - knee) * (1.0 - exp(-(has - knee) / (cap - knee)));
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -251,8 +368,8 @@ void keep(uint3 at : SV_DispatchThreadID) {
     float3 sum = 0;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
-        float3 c = max(radiance[p], 0.0);
-        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+        float3 c = radiance[p];
+        c = any((asuint(c) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(c, 0.0);
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
@@ -383,9 +500,14 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
-    float3 c = scattered[at];
+    float3 raw = scattered[at];
+    float3 c = any((asuint(raw) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(raw, 0.0);
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap) {
+        scattered[at] = c * (cap / has);
+    } else if (any(c != raw)) {
+        scattered[at] = c;
+    }
 }
 #endif
 
@@ -441,7 +563,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float lum_all = max(dot(all, LUMA), 1e-6);
     float3 found = all * clamp(1.0 + 2.0 * dot(lum_dir, ray) / lum_all, 0.1, 3.0);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
     // Indoors no brighter than one and a half times what the screen around
     // the texel sends out (5x5 cells, a seventh of the picture's height): the
     // estimate is a mean over the frame, which a window or the sky outside
@@ -464,7 +586,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float outside = saturate((cells[CELLS].a - 1.0) * 6.0);
     found *= lerp(min(1.0, near_l / max(dot(found, LUMA), 1e-6)), 1.0, outside);
     float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    was = any((asuint(was) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(was, 0.0);
     float3 sky = was;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
@@ -486,8 +608,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
-RWTexture2D<uint> light : register(u0);
+#if defined(RAISE) || defined(REFLECT_GUARD)
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -500,6 +621,48 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#endif
+
+#ifdef REFLECT_GUARD
+RWTexture2D<uint> kept_reflect : register(u0);
+// A reflection no brighter than `reflect_most` times the room's light indoors
+// (soft-compressed to preserve hue and specular variation), with gentle sky-miss
+// taming. Outdoors (when `reflect_interior_only` is on and stencil is bound),
+// skips clamping and desaturation so wet decks, rain, foliage, and cars keep
+// full vibrant colour, scrubbing only NaN/Inf and extreme >64 fireflies.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void guard_reflect(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float3 c = unpack(kept_reflect[at.xy]);
+    c = any((asuint(c) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(c, 0.0);
+    bool guard_here = true;
+    if (reflect_interior_only > 0.0 && has_stencil > 0.0 && stencil_width > 0u && stencil_height > 0u) {
+        int2 sp = clamp(
+            int2((float2(at.xy) + 0.5) * float2(stencil_width, stencil_height) / float2(width, height)),
+            int2(0, 0),
+            int2(stencil_width, stencil_height) - 1
+        );
+        guard_here = (stencil.Load(int3(sp, 0)).y & 8u) != 0u;
+    }
+    float y = dot(c, LUMA);
+    if (!guard_here) {
+        if (y > 64.0) c *= 64.0 / y;
+        kept_reflect[at.xy] = pack(c);
+        return;
+    }
+    float peak = max(c.r, max(c.g, c.b));
+    float sat = saturate((peak / max(y, 1e-6) - 2.5) * 0.35) * 0.75;
+    c = lerp(c, y.xxx, sat);
+    y = dot(c, LUMA);
+    float cap = reflect_most * max(dot(cells[CELLS].rgb, LUMA), 0.05);
+    if (y > 0.0) c *= soft_bound(y, cap) / y;
+    kept_reflect[at.xy] = pack(c);
+}
+#endif
+
+#ifdef RAISE
+RWTexture2D<uint> light : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -532,7 +695,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float3 found;
     if (constant > 0.0) {
-        found = float3(1.0, 0.98, 0.94) * constant * open;
+        found = float3(1.0, 0.98, 0.94) * max(constant, lowest) * open;
         light[p] = pack(found);
         return;
     }
@@ -578,6 +741,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // the shaded side of trees went black (2026-11-28, overhead signs).
     float outdoor = saturate(cells[CELLS].a - 1.0);
     found = max(found, cells[SKY].rgb * max(0.5 * missing, 0.25 * outdoor) * level * open);
+    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
+    // At least the floor (`VICTORY_AMBIENT_FLOOR`), shaded in creases as the rest.
+    found = max(found, float3(1.0, 0.98, 0.94) * lowest * open);
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory. Up to a multiple of the
@@ -617,6 +783,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
+/// 32-bit constants passed at root parameter 0 (`cbuffer Set : register(b0)`).
+const WORDS: usize = 18;
+
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2) * 16;
@@ -631,6 +800,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    reflect_guard: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -663,6 +833,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let reflect_guard = pipeline("REFLECT_GUARD", s!("guard_reflect"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -673,6 +844,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        reflect_guard,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -699,12 +871,35 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The resources and settings the ambient estimate holds, for companion passes
+/// such as mirror lighting (`crate::mirror`): `(cells, points, share, constant, floor)`
+/// or `None` while off or before a frame's light is kept.
+pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resource, f32, f32, f32)> {
+    if crate::pipeline::builder_runs() {
+        return None;
+    }
+    let (level, constant) = match set() {
+        Set::Off => return None,
+        Set::Estimate(level) => (level, 0.0),
+        Set::Constant(level) => (0.0, level),
+    };
+    if constant == 0.0 && !KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let pass = pass()?;
+    Some((&pass.cells, &pass.points, level, constant, floor()))
+}
+
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// The scene's stencil plane, for [`Role::Reflect`] when available.
+    pub(crate) stencil: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// The size of the stencil texture (`[0, 0]` if none).
+    pub(crate) stencil_size: [u32; 2],
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
@@ -812,12 +1007,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let (level, constant) = match (role, set(), specular()) {
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
-        (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
+        (Role::Reflect, _, _) if reflect_most() > 0.0 => (0.0, 0.0),
+        (Role::Reflect, _, _) => return false,
+        (Role::Radiance, Set::Off, None) if reflect_most() == 0.0 => return false,
+        (Role::Radiance, Set::Off, _) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32),
         (_, Set::Constant(level), _) => (0.0, level),
     };
-    let estimate = role == Role::Miss || constant == 0.0;
+    let estimate = matches!(role, Role::Miss | Role::Air | Role::Alpha | Role::Reflect) || constant == 0.0;
     if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
         if role == Role::Miss {
             note_miss(MissNote::NotReady);
@@ -827,19 +1025,36 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
-    static SAID: Mutex<u32> = Mutex::new(0);
+    if role == Role::Alpha && alpha() == 0.0 {
+        return false;
+    }
+    static SAID: Mutex<[u8; 6]> = Mutex::new([0; 6]);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 5 {
-            *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+        let n = &mut said[role as usize];
+        if *n < 2 {
+            *n += 1;
+            tracing::info!(
+                ?role,
+                size = ?views.size,
+                level,
+                constant,
+                floor = floor(),
+                reflect_most = reflect_most(),
+                reflect_interior_only = reflect_interior_only(),
+                alpha = alpha(),
+                stencil = views.stencil.is_some(),
+                stencil_size = ?views.stencil_size,
+                "a stand-in for the indirect light"
+            );
         }
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
+    list.note_ambient();
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -847,8 +1062,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[12] = reflect_most().to_bits();
+    words[13] = if role == Role::Resolve { floor() } else { 0.0 }.to_bits();
+    words[14] = if reflect_interior_only() { 1.0f32 } else { 0.0 }.to_bits();
+    words[15] = if views.stencil.is_some() { 1.0f32 } else { 0.0 }.to_bits();
+    words[16] = views.stencil_size[0];
+    words[17] = views.stencil_size[1];
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -856,11 +1077,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootDescriptorTable(5, views.stencil.unwrap_or(views.depth));
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -872,9 +1094,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
+            }
+            Role::Reflect => run(&pass.reflect_guard, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
-                if constant == 0.0 {
+                if constant == 0.0 || alpha() > 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }
@@ -922,6 +1147,8 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
+        assert_eq!(role(b"..CS_UpdateHistory_12345678.."), Some(Role::Reflect));
+        assert_eq!(role(b"..CS_SpatialFilterAlpha_87654321.."), Some(Role::Alpha));
         assert_eq!(role(b"CS_TemporalResolve"), None);
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
@@ -974,9 +1201,135 @@ mod tests {
         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
     }
 
+    #[test]
+    fn reflect_and_alpha_bounds_parse() {
+        assert_eq!(parse_positive_f32(""), 0.0);
+        assert_eq!(parse_positive_f32("0"), 0.0);
+        assert_eq!(parse_positive_f32("-1"), 0.0);
+        assert_eq!(parse_positive_f32("nan"), 0.0);
+        assert_eq!(parse_positive_f32("0.5"), 0.5);
+        assert_eq!(parse_positive_f32(" 0.20 "), 0.2);
+        assert_eq!(parse_positive_f32(" 4 "), 4.0);
+    }
+
+    #[test]
+    fn reflect_interior_only_settings() {
+        assert!(resolve_reflect_interior_only(None));
+        assert!(resolve_reflect_interior_only(Some("1")));
+        assert!(resolve_reflect_interior_only(Some("on")));
+        assert!(!resolve_reflect_interior_only(Some("")));
+        assert!(!resolve_reflect_interior_only(Some("0")));
+        assert!(!resolve_reflect_interior_only(Some("off")));
+        assert!(!resolve_reflect_interior_only(Some("false")));
+    }
+
+    #[test]
+    fn soft_bound_smoothly_caps_above_half() {
+        let cap = 0.2;
+        assert_eq!(soft_bound(0.05, cap), 0.05);
+        assert_eq!(soft_bound(0.1, cap), 0.1);
+        let mut last = soft_bound(0.1, cap);
+        for i in 1..=10 {
+            let now = soft_bound(0.1 + 0.05 * i as f32, cap);
+            assert!(now > last && now < cap, "{i}: {now}");
+            last = now;
+        }
+        let slope = (soft_bound(0.1001, cap) - soft_bound(0.1, cap)) / 0.0001;
+        assert!((slope - 1.0).abs() < 0.01, "{slope}");
+        assert_eq!(soft_bound(1.0, 0.0), 0.0);
+    }
+
+    fn raise_floor_step(found: [f32; 3], lowest: f32, open: f32) -> [f32; 3] {
+        let warm = [1.0, 0.98, 0.94];
+        [0, 1, 2].map(|i| {
+            let v = if found[i].is_finite() { found[i].max(0.0) } else { 0.0 };
+            v.max(warm[i] * lowest * open)
+        })
+    }
+
+    fn guard_reflect_step(c: [f32; 3], mean_luma: f32, reflect_most: f32, guard_here: bool) -> [f32; 3] {
+        const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+        let mut c = c.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+        let mut y = c[0] * LUMA[0] + c[1] * LUMA[1] + c[2] * LUMA[2];
+        if !guard_here {
+            if y > 64.0 {
+                let s = 64.0 / y;
+                c = c.map(|v| v * s);
+            }
+            return c;
+        }
+        let peak = c[0].max(c[1]).max(c[2]);
+        let sat = ((peak / y.max(1e-6) - 2.5) * 0.35).clamp(0.0, 1.0) * 0.75;
+        c = c.map(|v| v + (y - v) * sat);
+        y = c[0] * LUMA[0] + c[1] * LUMA[1] + c[2] * LUMA[2];
+        let cap = reflect_most * mean_luma.max(0.05);
+        if y > 0.0 {
+            let s = soft_bound(y, cap) / y;
+            c = c.map(|v| v * s);
+        }
+        c
+    }
+
+    #[test]
+    fn ambient_floor_lifts_black_floors_and_scrubs_nans() {
+        // Unlit pitch-black indoor floor (#000000) is lifted to warm shaded fill.
+        let dark = raise_floor_step([0.0, 0.0, 0.0], 0.20, 0.85);
+        assert!((dark[0] - 0.17).abs() < 1e-6);
+        assert!((dark[1] - 0.1666).abs() < 1e-6);
+        assert!((dark[2] - 0.1598).abs() < 1e-6);
+        // NaN/Inf is scrubbed to 0 before floor is applied.
+        let scrubbed = raise_floor_step([f32::NAN, f32::INFINITY, -1.0], 0.20, 1.0);
+        assert!((scrubbed[0] - 0.20).abs() < 1e-6);
+        assert!((scrubbed[1] - 0.196).abs() < 1e-6);
+        assert!((scrubbed[2] - 0.188).abs() < 1e-6);
+        // Well-lit interior surfaces stay untouched.
+        assert_eq!(raise_floor_step([0.6, 0.5, 0.4], 0.20, 1.0), [0.6, 0.5, 0.4]);
+    }
+
+    #[test]
+    fn reflect_guard_preserves_outdoors_and_soft_caps_indoors() {
+        // Outdoors (stencil interior bit clear): saturated warm sunset / foliage reflection keeps full colour.
+        let outdoor_patio = [2.4, 0.9, 0.2];
+        assert_eq!(guard_reflect_step(outdoor_patio, 1.0, 0.5, false), outdoor_patio);
+        // Outdoors extreme firefly (>64 luma) is capped while preserving hue ratio.
+        let bright_sun = [100.0, 50.0, 25.0]; // luma = 58.825 <= 64.0 -> untouched
+        assert_eq!(guard_reflect_step(bright_sun, 1.0, 0.5, false), bright_sun);
+        let firefly = [200.0, 100.0, 50.0]; // luma = 117.65 > 64.0 -> capped to 64.0
+        let capped = guard_reflect_step(firefly, 1.0, 0.5, false);
+        let capped_y = 0.2126 * capped[0] + 0.7152 * capped[1] + 0.0722 * capped[2];
+        assert!((capped_y - 64.0).abs() < 1e-3, "capped_y={capped_y}");
+        assert!((capped[0] / capped[1] - 2.0).abs() < 1e-5);
+        // Indoors (stencil interior bit set): NaN scrubbed, bright sky-miss capped below `reflect_most * mean_luma`.
+        assert_eq!(guard_reflect_step([f32::NAN, 0.0, f32::INFINITY], 0.2, 0.5, true), [0.0, 0.0, 0.0]);
+        let sky_leak = guard_reflect_step([0.1, 0.2, 10.0], 0.2, 0.5, true);
+        let leak_y = 0.2126 * sky_leak[0] + 0.7152 * sky_leak[1] + 0.0722 * sky_leak[2];
+        assert!(leak_y <= 0.5 * 0.2 + 1e-6);
+        // Indoors normal highlights keep variation below cap instead of flat-clipping.
+        let dim = guard_reflect_step([0.06, 0.06, 0.06], 0.2, 0.5, true);
+        let bright = guard_reflect_step([0.15, 0.15, 0.15], 0.2, 0.5, true);
+        assert!(bright[0] > dim[0] && bright[0] < 0.1);
+    }
+
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
+        assert!(SOURCE.contains(&format!("RootConstants(num32BitConstants={WORDS}, b0)")));
+        for (part, entry) in [
+            ("KEEP", "keep"),
+            ("KEEP", "mean"),
+            ("PLACE", "place"),
+            ("GATHER", "gather"),
+            ("RAISE", "raise"),
+            ("AIR", "clear_air"),
+            ("REFLECT", "reflect_light"),
+            ("REFLECT_GUARD", "guard_reflect"),
+        ] {
+            let source = format!("#define {part}\n{SOURCE}");
+            let entry_z = format!("{entry}\0");
+            let code = crate::host::compile(&source, windows::core::PCSTR(entry_z.as_ptr()), s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("{part} {entry}: {e}"));
+            assert!(!code.is_empty(), "{part} {entry}");
+        }
         let Some(host) = host() else {
             return;
         };

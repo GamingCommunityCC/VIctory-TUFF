@@ -1366,6 +1366,147 @@ mod tests {
             desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
         );
     }
+
+    #[test]
+    fn collect_refresh_buffers_and_two_queues_serialize_compute_write_before_direct_refresh() {
+        let Some(host) = super::host() else { return };
+        let make_shadow = |start: u64| {
+            let (buf, _) = host.upload_buffer(4096).unwrap();
+            crate::shadow::Shadow::test_shadow(buf, start, 4096)
+        };
+        let (s0, s1) = (make_shadow(0x10_0000), make_shadow(0x20_0000));
+        let p0 = std::sync::Arc::as_ptr(&s0) as usize;
+        let p1 = std::sync::Arc::as_ptr(&s1) as usize;
+
+        let l0 = host.new_list().unwrap();
+        l0.deferred().copies = vec![
+            super::Step::Refresh(s0.clone(), 0x10_0000, 64),
+            super::Step::Refresh(s1.clone(), 0x20_0000, 64),
+        ];
+        l0.close();
+        let l1 = host.new_list().unwrap();
+        l1.deferred().copies = vec![super::Step::Refresh(s1, 0x20_0000, 64)];
+        l1.close();
+
+        let mut got = Vec::new();
+        l0.collect_refresh_buffers(&mut got);
+        l1.collect_refresh_buffers(&mut got);
+        got.sort_unstable();
+        got.dedup();
+        let mut expected = vec![p0, p1];
+        expected.sort_unstable();
+        assert_eq!(got, expected);
+
+        let mut plan = super::two_queues::Plan::default();
+        let written = [p0];
+        let comp_ask = super::two_queues::Ask {
+            number: 1,
+            title: Some(super::two_queues::COMPUTE),
+            holds: 0,
+            card: false,
+            steps: false,
+            tiles: false,
+            textures: &[],
+            buffers_written: &written,
+            buffers_read: &[],
+            after: 0,
+        };
+        assert_eq!(plan.place_at(&comp_ask, super::two_queues::Engine::Compute, 10, 0), None);
+
+        let dir_ask = super::two_queues::Ask {
+            number: 2,
+            title: Some(0),
+            holds: 0,
+            card: false,
+            steps: false,
+            tiles: false,
+            textures: &[],
+            buffers_written: &[],
+            buffers_read: &got,
+            after: 0,
+        };
+        assert_eq!(
+            plan.place_at(&dir_ask, super::two_queues::Engine::Direct, 11, 0),
+            Some((10, super::two_queues::Why::Card))
+        );
+
+        l0.reset();
+        l1.reset();
+    }
+
+    /// Regression test: textures that fall back to `CreateCommittedResource`
+    /// (e.g. larger than half of `pool::BLOCK`) must never receive a
+    /// `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` barrier in a prelude or direct upload
+    /// (`ID3D12GraphicsCommandList::Close()` rejects it with `E_INVALIDARG`).
+    #[test]
+    fn prelude_and_direct_uploads_handle_committed_and_pooled_textures() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        let Some(host) = super::host() else { return };
+        // 4096x4096 R8G8B8A8_UNORM (format 28), 2 mips (~80 MiB): exceeds pool::BLOCK (64 MiB),
+        // forcing CreateCommittedResource -> copy.pooled == false.
+        let big_desc = [3u32, 0, 0, 0, 4096, 0, 4096, 0x2_0001, 28, 1, 0, 0x105, 0, 0];
+        let big_bytes = crate::resource::placed_bytes(&big_desc).unwrap() as usize;
+        // 256x256 BC7_UNORM (format 98), 9 mips (~44 KiB): fits in a pool block -> copy.pooled == true.
+        let small_desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let small_bytes = crate::resource::placed_bytes(&small_desc).unwrap() as usize;
+        // SAFETY: private address reservations never dereferenced by the GPU command recording path.
+        let (big_at, small_at) = unsafe {
+            (
+                VirtualAlloc(std::ptr::null(), big_bytes, MEM_RESERVE, PAGE_NOACCESS) as u64,
+                VirtualAlloc(std::ptr::null(), small_bytes, MEM_RESERVE, PAGE_NOACCESS) as u64,
+            )
+        };
+        assert_ne!(big_at, 0);
+        assert_ne!(small_at, 0);
+        let big = crate::resource::texture_at(big_at, &big_desc).unwrap();
+        let small = crate::resource::texture_at(small_at, &small_desc).unwrap();
+        let Some(big_upload) = crate::texture::PreludeUpload::for_test(big) else {
+            // SAFETY: reservations of our own when staging could not be created.
+            unsafe {
+                VirtualFree(big_at as *mut _, 0, MEM_RELEASE);
+                VirtualFree(small_at as *mut _, 0, MEM_RELEASE);
+            }
+            return;
+        };
+        let Some(small_upload) = crate::texture::PreludeUpload::for_test(small) else {
+            crate::texture::unstage(big);
+            // SAFETY: reservations of our own when staging could not be created.
+            unsafe {
+                VirtualFree(big_at as *mut _, 0, MEM_RELEASE);
+                VirtualFree(small_at as *mut _, 0, MEM_RELEASE);
+            }
+            return;
+        };
+        assert!(!big_upload.copy.pooled, "oversized texture must fall back to committed resource");
+        if crate::pool::on() {
+            assert!(small_upload.copy.pooled, "small texture should be pooled when pool is enabled");
+        }
+        // 1) Prelude path (`preludes`), including duplicate first_upload entries.
+        let list = host.new_list().unwrap();
+        list.transition(big, 0x80);
+        list.transition(small, 0x80);
+        let ([prelude, _], _) = list.preludes(&[
+            (big_upload, true),
+            (small_upload.clone(), true),
+            (small_upload, true),
+        ]);
+        assert!(prelude.is_some());
+        list.close();
+        drop(prelude);
+        list.reset();
+        drop(list);
+        // 2) Direct `record_upload` path.
+        let direct = host.new_list().unwrap();
+        crate::texture::upload(&direct, big, &crate::resource::host_copy(big).unwrap().texture);
+        crate::texture::upload(&direct, small, &crate::resource::host_copy(small).unwrap().texture);
+        direct.close();
+        direct.reset();
+        drop(direct);
+        // SAFETY: plain device health query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        crate::texture::unstage(big);
+        crate::texture::unstage(small);
+    }
 }
 
 /// The batches of clamped records in one scratch buffer
@@ -1444,6 +1585,9 @@ pub(crate) struct HostList {
     /// ([`HostList::leave_open`]): that reset finds nothing to undo. The
     /// list's title calls and epoch then, each plus one (0: not left open).
     left_open: [std::sync::atomic::AtomicU64; 2],
+    /// Whether this list read/wrote persistent [`crate::ambient`] `cells`/`points`
+    /// UAV buffers (`two_queues::AMBIENT_KEY`).
+    pub(crate) has_ambient: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4628,6 +4772,7 @@ impl Host {
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+                has_ambient: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6316,7 +6461,7 @@ impl Host {
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         // The plan for two queues: the textures' states before the preludes
         // move them.
-        let probe = two_queues::on().then(|| two_queues::probe(runs));
+        let mut probe = two_queues::on().then(|| two_queues::probe(runs));
         stage.next("submit: the sweep");
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -6496,6 +6641,22 @@ impl Host {
         }
         let declared = declared_writes(runs);
         let card = self.card_before(&mut submitted, &declared, &picked, flown, compute_route);
+        if let Some(probe) = &mut probe {
+            probe.note_written_buffers(declared.iter().map(|(s, _)| std::sync::Arc::as_ptr(s) as usize));
+            probe.note_written_buffers(picked.written.iter().map(|(s, ..)| std::sync::Arc::as_ptr(s) as usize));
+            if let Some(card) = &card {
+                probe.note_written_buffers(card._synced.iter().map(|s| std::sync::Arc::as_ptr(s) as usize));
+            }
+            let mut read_buffers: Vec<usize> = picked
+                .looked
+                .iter()
+                .map(|l| std::sync::Arc::as_ptr(&l.0) as usize)
+                .collect();
+            for list in runs {
+                list.collect_refresh_buffers(&mut read_buffers);
+            }
+            probe.note_read_buffers(read_buffers);
+        }
         // (With the queue itself the plan is made as the submission goes.)
         let probe = match probe {
             Some(probe) if !two_queues::real() => {
@@ -7231,6 +7392,7 @@ impl HostList {
         self._alive.used();
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
+        self.has_ambient.store(false, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7332,6 +7494,11 @@ impl HostList {
     pub(crate) fn has_recorded_work(&self) -> bool {
         !self.deferred().copies.is_empty()
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Records that this list read/wrote persistent [`crate::ambient`] `cells`/`points` UAVs.
+    pub(crate) fn note_ambient(&self) {
+        self.has_ambient.store(true, Ordering::Relaxed);
     }
 
     /// `state` (a host state) as this list names it: of a compute list
@@ -7701,8 +7868,10 @@ impl HostList {
             let at = part(real, COPY_DEST) & back.map_or(1, |real| part(COPY_DEST, real));
             // A texture cut from a block may lie where another did: what the
             // card holds of that one is done with before the first upload
-            // into this one.
-            if crate::pool::on() && *first_upload {
+            // into this one. Committed and reserved textures do not share a
+            // pool block, and D3D12 rejects aliasing barriers on committed
+            // resources (`E_INVALIDARG`).
+            if copy.pooled && *first_upload {
                 aliasing[at].push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -7976,6 +8145,17 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+        }
+    }
+
+    /// Collects the `Shadow` copy pointers read by [`Step::Refresh`] steps in
+    /// this recording for cross-queue hazard tracking.
+    pub(crate) fn collect_refresh_buffers(&self, out: &mut Vec<usize>) {
+        let deferred = self.deferred();
+        for step in &deferred.copies {
+            if let Step::Refresh(shadow, ..) = step {
+                out.push(std::sync::Arc::as_ptr(shadow) as usize);
+            }
         }
     }
 

@@ -132,6 +132,11 @@ pub(crate) fn twin_refused() {
     }
 }
 
+/// Synthetic resource key representing [`crate::ambient`] `cells`/`points`
+/// persistent UAV buffers shared between Compute (`ambient::after`) and Direct
+/// (`mirror::light`, `ambient::after`).
+const AMBIENT_KEY: usize = usize::MAX - 0x414d;
+
 /// What [`READ`] and [`STATE`] say of a texture a list begins with `first`
 /// and ends with `last`.
 pub(crate) fn holds_of(first: u32, last: u32) -> u8 {
@@ -174,6 +179,12 @@ pub(crate) struct Ask<'a> {
     pub(crate) tiles: bool,
     /// The host textures its lists name.
     pub(crate) textures: &'a [usize],
+    /// Host `Shadow` buffers written by this submission (`GpuWrite`, `Placed`,
+    /// `declared`, `picked.written`, `card_dirty`).
+    pub(crate) buffers_written: &'a [usize],
+    /// Host `Shadow` buffers read by this submission (`Step::Refresh`,
+    /// `picked.looked`).
+    pub(crate) buffers_read: &'a [usize],
     /// The number of the submission whose bottom-of-pipe write met a wait
     /// it passed (0: none).
     pub(crate) after: u64,
@@ -209,6 +220,9 @@ pub(crate) struct Plan {
     card: [Option<Sent>; 2],
     /// The last submission that named each texture.
     textures: HashMap<usize, Sent>,
+    /// The last submission that wrote or read each `Shadow` buffer.
+    buffers_written: HashMap<usize, Sent>,
+    buffers_read: HashMap<usize, Sent>,
     /// The submissions lately, in order.
     recent: VecDeque<Sent>,
 }
@@ -242,6 +256,13 @@ impl Plan {
         }
         for t in ask.textures {
             behind(self.textures.get(t).copied(), Why::Texture);
+        }
+        for b in ask.buffers_written {
+            behind(self.buffers_written.get(b).copied(), Why::Card);
+            behind(self.buffers_read.get(b).copied(), Why::Card);
+        }
+        for b in ask.buffers_read {
+            behind(self.buffers_written.get(b).copied(), Why::Card);
         }
         if ask.after > finished {
             let at = self.recent.partition_point(|s| s.0 < ask.after);
@@ -314,8 +335,20 @@ impl Plan {
         for &t in ask.textures {
             self.textures.insert(t, sent);
         }
+        for &b in ask.buffers_written {
+            self.buffers_written.insert(b, sent);
+        }
+        for &b in ask.buffers_read {
+            self.buffers_read.insert(b, sent);
+        }
         if self.textures.len() > 4 * REMEMBERED {
             self.textures.retain(|_, s| s.0 > finished);
+        }
+        if self.buffers_written.len() > 4 * REMEMBERED {
+            self.buffers_written.retain(|_, s| s.0 > finished);
+        }
+        if self.buffers_read.len() > 4 * REMEMBERED {
+            self.buffers_read.retain(|_, s| s.0 > finished);
         }
         self.recent.push_back(sent);
         if self.recent.len() > REMEMBERED {
@@ -443,13 +476,35 @@ pub(crate) struct Probe {
     title: Option<(u32, u64)>,
     holds: u8,
     textures: Vec<usize>,
+    buffers_written: Vec<usize>,
+    buffers_read: Vec<usize>,
     tiles: u64,
+}
+
+impl Probe {
+    /// Notes additional `Shadow` buffers written during preparation (`card_dirty`,
+    /// `declared`, `picked.written`).
+    pub(crate) fn note_written_buffers(&mut self, buffers: impl IntoIterator<Item = usize>) {
+        self.buffers_written.extend(buffers);
+        self.buffers_written.sort_unstable();
+        self.buffers_written.dedup();
+    }
+
+    /// Notes additional `Shadow` buffers read during preparation (`picked.looked`,
+    /// `Step::Refresh`).
+    pub(crate) fn note_read_buffers(&mut self, buffers: impl IntoIterator<Item = usize>) {
+        self.buffers_read.extend(buffers);
+        self.buffers_read.sort_unstable();
+        self.buffers_read.dedup();
+    }
 }
 
 /// Looks at the lists of a submission about to be prepared.
 pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
     let mut holds = 0;
     let mut textures = Vec::new();
+    let mut buffers_written = Vec::new();
+    let mut has_ambient = false;
     for list in runs {
         let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
         for (key, (usage, copy)) in states.iter() {
@@ -460,16 +515,38 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
             }
         }
         drop(states);
+        if list.has_ambient.load(Relaxed) {
+            has_ambient = true;
+        }
         if !list.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             holds |= TWINS;
         }
+        let deferred = list.deferred();
+        for step in &deferred.copies {
+            match step {
+                super::Step::GpuWrite(shadow, ..) => {
+                    buffers_written.push(std::sync::Arc::as_ptr(shadow) as usize);
+                }
+                super::Step::Placed(placed) => {
+                    buffers_written.push(std::sync::Arc::as_ptr(&placed.shadow) as usize);
+                }
+                _ => {}
+            }
+        }
+    }
+    if has_ambient {
+        textures.push(AMBIENT_KEY);
     }
     textures.sort_unstable();
     textures.dedup();
+    buffers_written.sort_unstable();
+    buffers_written.dedup();
     Probe {
         title: TITLE.get(),
         holds,
         textures,
+        buffers_written,
+        buffers_read: Vec::new(),
         tiles: TILES.load(Relaxed),
     }
 }
@@ -501,6 +578,8 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
         steps,
         tiles: TILES.load(Relaxed) != probe.tiles,
         textures: &probe.textures,
+        buffers_written: &probe.buffers_written,
+        buffers_read: &probe.buffers_read,
         after: probe.title.map_or(0, |t| t.1),
     };
     let placed = {
@@ -584,6 +663,8 @@ fn ask_of<'a>(probe: &'a Probe, number: u64, card: bool, steps: bool) -> Ask<'a>
         steps,
         tiles: TILES.load(Relaxed) != probe.tiles,
         textures: &probe.textures,
+        buffers_written: &probe.buffers_written,
+        buffers_read: &probe.buffers_read,
         after: probe.title.map_or(0, |t| t.1),
     }
 }
@@ -811,6 +892,8 @@ mod tests {
             steps: false,
             tiles: false,
             textures: &[],
+            buffers_written: &[],
+            buffers_read: &[],
             after: 0,
         }
     }
@@ -960,6 +1043,47 @@ mod tests {
         // Finished: nothing to wait for.
         plan.place_at(&Ask { textures: &t, ..ask(5, COMPUTE_QUEUE) }, Engine::Compute, 8, 0);
         assert_eq!(plan.place_at(&Ask { textures: &t, ..ask(6, DIRECT) }, Engine::Direct, 9, 5), None);
+    }
+
+    /// A `Shadow` buffer written on compute makes direct reads/writes wait;
+    /// concurrent reads on both queues stay independent until one writes.
+    #[test]
+    fn shared_buffers_serialize_writes_across_queues() {
+        let mut plan = Plan::default();
+        let buf = [0x800usize];
+        // Two concurrent readers do not block each other.
+        assert_eq!(plan.place_at(&Ask { buffers_read: &buf, ..ask(1, DIRECT) }, Engine::Direct, 1, 0), None);
+        assert_eq!(plan.place_at(&Ask { buffers_read: &buf, ..ask(2, COMPUTE_QUEUE) }, Engine::Compute, 2, 0), None);
+        // Compute writes buffer (signal 3), direct reads same buffer -> waits on 3.
+        assert_eq!(plan.place_at(&Ask { buffers_written: &buf, ..ask(3, COMPUTE_QUEUE) }, Engine::Compute, 3, 0), None);
+        let w = plan.place_at(&Ask { buffers_read: &buf, ..ask(4, DIRECT) }, Engine::Direct, 4, 0);
+        assert_eq!(w, Some((3, Why::Card)));
+        // Compute reads buffer (signal 5), direct writes same buffer -> waits on 5.
+        assert_eq!(plan.place_at(&Ask { buffers_read: &buf, ..ask(5, COMPUTE_QUEUE) }, Engine::Compute, 5, 0), None);
+        let w = plan.place_at(&Ask { buffers_written: &buf, ..ask(6, DIRECT) }, Engine::Direct, 6, 0);
+        assert_eq!(w, Some((5, Why::Card)));
+    }
+
+    #[test]
+    fn ambient_lists_serialize_between_compute_and_direct() {
+        let Some(host) = super::super::host() else { return };
+        let compute = host.new_list_of(true).unwrap();
+        let direct = host.new_list().unwrap();
+        compute.note_ambient();
+        direct.note_ambient();
+        let p_c = for_title(COMPUTE_QUEUE, 0, || probe(&[&compute]));
+        let p_d = for_title(DIRECT, 0, || probe(&[&direct]));
+        assert!(p_c.textures.contains(&AMBIENT_KEY));
+        assert!(p_d.textures.contains(&AMBIENT_KEY));
+        let mut plan = Plan::default();
+        let c_ask = ask_of(&p_c, 1, false, false);
+        assert_eq!(plan.place_at(&c_ask, Engine::Compute, 1, 0), None);
+        let d_ask = ask_of(&p_d, 2, false, false);
+        assert_eq!(plan.place_at(&d_ask, Engine::Direct, 2, 0), Some((1, Why::Texture)));
+        compute.close();
+        direct.close();
+        compute.reset();
+        direct.reset();
     }
 
     /// What a compute list names: the non-pixel read alone of the two read
