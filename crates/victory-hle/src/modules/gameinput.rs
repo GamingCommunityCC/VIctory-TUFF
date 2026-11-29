@@ -633,7 +633,11 @@ const CLOCK: usize = 0x0ab5_cdd0;
 
 /// Whether the mapped title is the one these offsets belong to.
 fn fits_title(base: usize) -> bool {
-    peek::<u32>(base + 0x3c).and_then(|pe| peek::<u32>(base + pe as usize + 0x50)) == Some(IMAGE_SIZE)
+    let Some(pe) = peek::<u32>(base + 0x3c).filter(|pe| *pe < 4096) else { return false };
+    let pe = base + pe as usize;
+    peek::<u32>(pe) == Some(0x4550)
+        && peek::<u32>(pe + 8) == Some(1_794_606_036)
+        && peek::<u32>(pe + 0x50) == Some(IMAGE_SIZE)
 }
 
 /// Where the player's cash lives: an image offset, then offsets to add after
@@ -700,197 +704,71 @@ fn keep_money(base: usize) {
     }
 }
 
-/// The entity pool (records of 0x100 bytes: +0x70 position, +0x9c handle),
-/// the lookup that finds a handle's person part (0 when not a person), and
-/// the hand-over of player control `(record, 2)`; offsets from the image start.
-const POOL: usize = 0x0abb_6918;
-const PERSON_PART: usize = 0x04e7_26b0;
-const TAKE_CONTROL: usize = 0x056f_aca0;
+/// Request a stock story switch without constructing a script callback. The
+/// game prepares an inactive profile and completes the swap in its update.
+fn request_story_switch(base: usize, id: u32) {
+    const MODE_OBJECT: usize = 0x0aae_3b70;
+    const STORY_MODE: u32 = 0x5b5e_effe;
+    const CONTEXT_ROOT: usize = 0x0a94_b7a8;
+    const PROFILE_LOOKUP: usize = 0x04fc_d1c0;
+    const SCRIPT_LOCK: usize = 0x0aad_44e0;
+    const LOCK: usize = 0x0000_4b40;
+    const UNLOCK: usize = 0x04d9_dab0;
+    const REQUEST: usize = 0x0284_aa10;
+    const CURRENT_STORY_ID: usize = 0x05cd_08e0;
 
-/// Who the player was before the menu handed control away: record, handle.
-static ORIGINAL: Mutex<Option<(usize, u32)>> = Mutex::new(None);
-
-/// The nearest live person record other than the player, within 50 m.
-fn nearest_person(base: usize) -> Option<usize> {
-    let pool = peek::<usize>(base + POOL).filter(|&p| p > 0x10000)?;
-    let head = peek::<[u64; 7]>(pool)?;
-    let (records, stride, count, flags, mask) =
-        (head[0] as usize, head[1] as u32 as usize, (head[1] >> 32) as usize, head[5] as usize, head[6] as u32);
-    let player = peek::<usize>(base + PLAYER)?;
-    let at = peek::<[f32; 3]>(player + 0x70)?;
-    // SAFETY: the title's own pure lookup, one integer in.
-    let person: extern "C" fn(u32) -> usize = unsafe { std::mem::transmute(base + PERSON_PART) };
-    let mut best = None;
-    for i in 0..count.min(4096) {
-        if !peek::<u32>(flags + 4 * i)? & mask != 0 {
-            continue;
-        }
-        let record = records + i * stride;
-        if record == player {
-            continue;
-        }
-        let (Some(handle), Some(p)) = (peek::<u32>(record + 0x9c), peek::<[f32; 3]>(record + 0x70)) else { continue };
-        let d = (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2);
-        if d < 50.0 * 50.0 && best.is_none_or(|(b, _)| d < b) && person(handle) != 0 {
-            best = Some((d, record));
-        }
-    }
-    best.map(|b| b.1)
-}
-
-/// The title's model lookup `(hash, *index, 0) -> model`, model request
-/// `(request, index)`, loaded check `(request) -> bool`, release `(request)`,
-/// spawn parameters set-up `(params)`, spawn `(callbacks, callbacks, params, 32 zero bytes)`
-/// and the parameters' clean-up pair; offsets from the image start.
-const MODEL_LOOKUP: usize = 0x000b_f810;
-const MODEL_REQUEST: usize = 0x03b2_5440;
-const MODEL_LOADED: usize = 0x03b2_54c0;
-const MODEL_RELEASE: usize = 0x052d_56f0;
-const SPAWN_SETUP: usize = 0x0528_5ab0;
-const SPAWN: usize = 0x0079_20b0;
-const SPAWN_DONE_A: usize = 0x0528_58a0;
-const SPAWN_DONE_B: usize = 0x0522_4170;
-/// The title's do-nothing callback.
-const NOTHING: usize = 0x0000_4380;
-
-/// A "become" under way: the model asked for, its request, when it began,
-/// and whether the person was spawned yet.
-struct Becoming {
-    hash: u64,
-    request: Box<[u64; 8]>,
-    began: Instant,
-    spawned: bool,
-}
-
-static BECOMING: Mutex<Option<Becoming>> = Mutex::new(None);
-
-/// Moves a "become" on, one step a poll: model loaded, person spawned beside
-/// the player, then found and played as (10 seconds at most).
-fn become_step(base: usize) {
-    let mut slot = BECOMING.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(job) = slot.as_mut() else { return };
-    let at = |offset: usize| base + offset;
-    // SAFETY (all title calls below): the title's own functions, on its input
-    // thread, with the arguments its own vehicle cheat passes them.
-    let release: extern "C" fn(*mut u64) = unsafe { std::mem::transmute(at(MODEL_RELEASE)) };
-    if job.began.elapsed() > Duration::from_secs(10) {
-        tracing::warn!(hash = format_args!("{:#x}", job.hash), "mod menu: become gave up");
-        if job.request[7] != 0 {
-            release(job.request.as_mut_ptr());
-        }
-        *slot = None;
+    let Some(mode) = peek::<usize>(base + MODE_OBJECT).filter(|p| *p > 0x10000) else { return };
+    if peek::<u32>(mode + 0x40) != Some(STORY_MODE) || peek::<u32>(mode + 0x48) != Some(STORY_MODE) {
+        tracing::warn!(id, "mod menu: switch requires an active story session");
         return;
     }
-    let Some(player) = peek::<usize>(at(PLAYER)).filter(|&p| p > 0x10000) else { return };
-    if !job.spawned {
-        let lookup: extern "C" fn(u64, *mut u32, u64) -> usize = unsafe { std::mem::transmute(at(MODEL_LOOKUP)) };
-        let mut index = 0x3f_ffffu32;
-        if lookup(job.hash, &mut index, 0) == 0 || !index & 0x3f_ffff == 0 {
-            tracing::warn!("mod menu: model not known");
-            *slot = None;
-            return;
+    let Some(root) = peek::<usize>(base + CONTEXT_ROOT).filter(|p| *p > 0x10000) else { return };
+    let context = root + 0x158;
+    // SAFETY: these entry points are for the verified title build. Use
+    // the lock taken by the game's own script wrapper before requesting
+    // the change. The null callback has an explicit branch in REQUEST.
+    unsafe {
+        let lock: extern "C" fn(usize) = std::mem::transmute(base + LOCK);
+        let unlock: extern "C" fn(usize) = std::mem::transmute(base + UNLOCK);
+        let current: extern "C" fn() -> u32 = std::mem::transmute(base + CURRENT_STORY_ID);
+        let lookup: extern "C" fn(u32) -> usize = std::mem::transmute(base + PROFILE_LOOKUP);
+        let request: extern "C" fn(usize, u32, u32, u32, u8, usize) = std::mem::transmute(base + REQUEST);
+        lock(base + SCRIPT_LOCK);
+        let before = current();
+        let pending = peek::<u32>(context + 0x10);
+        if before == id {
+            tracing::info!(id, "mod menu: already controlling the requested protagonist");
+        } else if pending != Some(0) {
+            tracing::warn!(id, ?pending, "mod menu: a story switch is already pending");
+        } else {
+            let entry = lookup(id);
+            if entry < 0x10000 || peek::<usize>(entry + 0x180).is_none_or(|p| p <= 0x10000) {
+                tracing::warn!(id, "mod menu: that story profile is unavailable in this scene");
+            } else {
+                request(context, id, 0, 0, 0, 0);
+                let after = current();
+                let pending = peek::<u32>(context + 0x10);
+                tracing::info!(id, before, after, ?pending, "mod menu: story switch request returned");
+            }
         }
-        if job.request[7] == 0 {
-            let request: extern "C" fn(*mut u64, u32) = unsafe { std::mem::transmute(at(MODEL_REQUEST)) };
-            request(job.request.as_mut_ptr(), index);
-            job.request[7] = 1;
-        }
-        let loaded: extern "C" fn(*mut u64) -> u8 = unsafe { std::mem::transmute(at(MODEL_LOADED)) };
-        if loaded(job.request.as_mut_ptr()) == 0 {
-            return;
-        }
-        let (Some(pos), Some(ahead)) = (peek::<[f32; 4]>(player + 0x70), peek::<[f32; 4]>(player + 0x50)) else { return };
-        let mut params = vec![0u128; 0x80];
-        let p = params.as_mut_ptr().cast::<u8>();
-        let setup: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(at(SPAWN_SETUP)) };
-        setup(p);
-        // SAFETY: inside the 0x800-byte block; the layout the title's own
-        // person spawners fill (type 0xa, identity turn, position).
-        unsafe {
-            *p = 1;
-            *p.add(0x270) = 1;
-            *p.add(0x277) = 1;
-            *(p.add(0x630) as *mut u32) = index;
-            *(p.add(0x634) as *mut u64) = 0x5_0000_000a;
-            *(p.add(0x650) as *mut f32) = 1.0;
-            *(p.add(0x664) as *mut f32) = 1.0;
-            *(p.add(0x678) as *mut f32) = 1.0;
-            *(p.add(0x680) as *mut [f32; 4]) = [pos[0] + ahead[0] * 1.5, pos[1] + ahead[1] * 1.5, pos[2] + 0.2, 1.0];
-            *p.add(0x691) = 1;
-            *(p.add(0x693) as *mut u16) = 0x101;
-            *p.add(0x696) = 1;
-            *p.add(0x6c5) = 1;
-            *p.add(0x6e0) = 0x16;
-            *(p.add(0x730) as *mut u16) = 0x10;
-        }
-        let mut context = [0u64; 2];
-        let mut first = [context.as_mut_ptr() as usize, at(NOTHING), at(NOTHING), at(NOTHING)];
-        let mut second = [context.as_mut_ptr() as usize + 8, at(NOTHING), at(NOTHING), at(NOTHING)];
-        // The fourth argument: 32 bytes its callers zero.
-        let mut extra = [0u64; 4];
-        let spawn: extern "C" fn(*mut usize, *mut usize, *mut u8, *mut u64) -> u32 =
-            unsafe { std::mem::transmute(at(SPAWN)) };
-        let id = spawn(first.as_mut_ptr(), second.as_mut_ptr(), p, extra.as_mut_ptr());
-        // SAFETY: inside the block; the clean-up the title runs after a spawn.
-        unsafe { *(p.add(0x350) as *mut u64) = 0x16 };
-        let done_a: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(at(SPAWN_DONE_A)) };
-        let done_b: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(at(SPAWN_DONE_B)) };
-        // SAFETY: inside the block.
-        done_a(unsafe { p.add(0x280) });
-        // SAFETY: inside the block.
-        done_b(unsafe { p.add(0x130) });
-        tracing::info!(id, hash = format_args!("{:#x}", job.hash), "mod menu: person spawned");
-        job.spawned = true;
-        return;
+        unlock(base + SCRIPT_LOCK);
     }
-    // Spawned: a person of that model within 10 m.
-    let Some(to) = person_of(base, job.hash, player) else { return };
-    release(job.request.as_mut_ptr());
-    *slot = None;
-    drop(slot);
-    let mut original = ORIGINAL.lock().unwrap_or_else(PoisonError::into_inner);
-    if original.is_none() {
-        *original = peek::<u32>(player + 0x9c).map(|h| (player, h));
-    }
-    drop(original);
-    let take: extern "C" fn(usize, u64) = unsafe { std::mem::transmute(at(TAKE_CONTROL)) };
-    take(to, 2);
-    tracing::info!("mod menu: playing as the spawned person");
-}
-
-/// A live record of model `hash` within 10 m of `player`, not the player.
-fn person_of(base: usize, hash: u64, player: usize) -> Option<usize> {
-    let pool = peek::<usize>(base + POOL).filter(|&p| p > 0x10000)?;
-    let head = peek::<[u64; 7]>(pool)?;
-    let (records, stride, count, flags, mask) =
-        (head[0] as usize, head[1] as u32 as usize, (head[1] >> 32) as usize, head[5] as usize, head[6] as u32);
-    let at = peek::<[f32; 3]>(player + 0x70)?;
-    (0..count.min(4096)).rev().find_map(|i| {
-        if !peek::<u32>(flags + 4 * i)? & mask != 0 {
-            return None;
-        }
-        let record = records + i * stride;
-        let model = peek::<usize>(record + 0x20).filter(|&m| m > 0x10000)?;
-        let p = peek::<[f32; 3]>(record + 0x70)?;
-        let d = (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2);
-        (record != player && peek::<u64>(model + 0x60)? == hash && d < 100.0).then_some(record)
-    })
 }
 
 /// The clock held by the menu's freeze, and when it was last put back.
 static HELD: Mutex<Option<([u32; 3], Instant)>> = Mutex::new(None);
 
-/// Does what the Swave mod menu asked for, here on the title's input thread
-/// (where its own cheat entry runs), once a player exists.
+/// Runs the menu's actions from a title input poll once a player exists.
+/// Several title threads poll input. Leave jobs queued if another poll is
+/// already handling them, including when a game call polls input recursively.
 fn run_cheats() {
     use victory_gpu::Job;
+    static RUNNING: Mutex<()> = Mutex::new(());
+    let Ok(_running) = RUNNING.try_lock() else { return };
     let Some(base) = crate::runtime::main_image() else { return };
     let mut jobs = victory_gpu::take_jobs();
     if !jobs.iter().any(|j| matches!(j, Job::KeepMoney(_) | Job::SetMoney(_))) {
         keep_money(base);
-    }
-    if fits_title(base) {
-        become_step(base);
     }
     {
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -904,10 +782,12 @@ fn run_cheats() {
     if jobs.is_empty() {
         return;
     }
-    let fits = fits_title(base);
-    // SAFETY: as above.
-    if !fits || unsafe { *((base + PLAYER) as *const usize) } == 0 {
-        tracing::warn!(count = jobs.len(), "mod menu jobs dropped: not this title, or no player yet");
+    if !fits_title(base) {
+        tracing::warn!(count = jobs.len(), "mod menu jobs dropped: unsupported game build");
+        return;
+    }
+    if peek::<usize>(base + PLAYER).is_none_or(|p| p <= 0x10000) {
+        tracing::warn!(count = jobs.len(), "mod menu jobs dropped: no player yet");
         return;
     }
     for job in jobs {
@@ -934,37 +814,7 @@ fn run_cheats() {
                 let now = money(base).iter().map(|c| c.1).max().unwrap_or(0);
                 *MONEY_KEPT.lock().unwrap_or_else(PoisonError::into_inner) = on.then(|| (now, Instant::now()));
             }
-            Job::Possess => {
-                let Some(to) = nearest_person(base) else {
-                    tracing::warn!("mod menu: nobody within 50 m to play as");
-                    continue;
-                };
-                let mut original = ORIGINAL.lock().unwrap_or_else(PoisonError::into_inner);
-                if original.is_none() {
-                    // SAFETY: the player global, checked set above.
-                    let me = unsafe { *((base + PLAYER) as *const usize) };
-                    *original = peek::<u32>(me + 0x9c).map(|h| (me, h));
-                }
-                // SAFETY: the title's own hand-over of player control.
-                let take: extern "C" fn(usize, u64) = unsafe { std::mem::transmute(base + TAKE_CONTROL) };
-                take(to, 2);
-            }
-            Job::Become(hash) => {
-                let mut slot = BECOMING.lock().unwrap_or_else(PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(Becoming { hash, request: Box::new([0; 8]), began: Instant::now(), spawned: false });
-                }
-            }
-            Job::Unpossess => {
-                let Some((me, handle)) = ORIGINAL.lock().unwrap_or_else(PoisonError::into_inner).take() else { continue };
-                if peek::<u32>(me + 0x9c) != Some(handle) {
-                    tracing::warn!("mod menu: your own character is gone; staying as this one");
-                    continue;
-                }
-                // SAFETY: as for Possess, back to the record we came from.
-                let take: extern "C" fn(usize, u64) = unsafe { std::mem::transmute(base + TAKE_CONTROL) };
-                take(me, 2);
-            }
+            Job::StorySwitch(id) => request_story_switch(base, id),
             Job::Freeze(on) => {
                 // SAFETY: the title's clock, three integers.
                 let now = unsafe { *((base + CLOCK) as *const [u32; 3]) };

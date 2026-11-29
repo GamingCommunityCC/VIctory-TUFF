@@ -17,8 +17,7 @@
 //! - `time <h> [m]`: the clock set; `freeze on|off`: the clock held or not;
 //! - `weather <0-167>|natural`: one weather type kept, or the natural cycle;
 //! - `money keep on|off`, `money set <n>`: purchases paid back, cash set;
-//! - `possess`, `unpossess`: play as the nearest person, back to yourself;
-//! - `become lucia|jason`: that protagonist spawned beside you and played as.
+//! - `become lucia|jason`: request the game's own story-character switch.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -74,16 +73,11 @@ pub enum Job {
     KeepMoney(bool),
     /// Cash set to this.
     SetMoney(i32),
-    /// Control handed to the nearest other person.
-    Possess,
-    /// Control back to who the player was before the first [`Job::Possess`].
-    Unpossess,
-    /// A person of this model spawned beside the player, then played as.
-    Become(u64),
+    /// The game's registered story character ID.
+    StorySwitch(u32),
 }
 
-/// Person models the menu can become, by name: the title's model hashes.
-pub const PEOPLE: [(&str, u64); 2] = [("lucia", 0x6b13_b6b4_3f95_9856), ("jason", 0xfbf1_dae4_1545_b75d)];
+const STORY_CHARACTERS: [(&str, u32); 2] = [("lucia", 0xd058_819f), ("jason", 0x072b_3ff4)];
 
 /// Whether cash is kept (as asked; the input thread does the keeping).
 static MONEY_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -255,26 +249,14 @@ pub(crate) fn answer(line: &str) -> String {
             }
             _ => "err money set <amount>".to_owned(),
         },
-        (Some("possess"), ..) => {
-            ask(&[Job::Possess]);
-            "ok possess".to_owned()
+        (Some("become"), Some(name), None) => {
+            let Some(&(_, id)) = STORY_CHARACTERS.iter().find(|(character, _)| *character == name) else {
+                return "err become lucia|jason".to_owned();
+            };
+            ask(&[Job::StorySwitch(id)]);
+            format!("ok requested story switch to {name}")
         }
-        // Off until people spawn through the title's population spawner: the
-        // generic spawner (kind 0xa) builds no person and crashes the title.
-        (Some("become"), Some(who), _) if std::env::var_os("VICTORY_MENU_BECOME").is_none() => {
-            format!("err become {who}: not ready yet")
-        }
-        (Some("become"), Some(who), _) => match PEOPLE.iter().find(|p| p.0 == who) {
-            Some(&(name, hash)) => {
-                ask(&[Job::Become(hash)]);
-                format!("ok becoming {name}")
-            }
-            None => format!("err become {}", PEOPLE.map(|p| p.0).join("|")),
-        },
-        (Some("unpossess"), ..) => {
-            ask(&[Job::Unpossess]);
-            "ok unpossess".to_owned()
-        }
+        (Some("possess" | "unpossess"), ..) => "err raw NPC possession disabled".to_owned(),
         (Some("weather"), Some("natural"), _) => {
             ask(&[Job::Write(WEATHER_KEPT, u32::MAX), Job::Write(WEATHER_FORCED, u32::MAX)]);
             "ok weather natural".to_owned()
@@ -338,5 +320,13 @@ mod tests {
         assert!(answer("status").ends_with("money=1"));
         assert_eq!(take_jobs(), vec![Job::SetMoney(1_000_000), Job::KeepMoney(true)]);
         answer("money keep off");
+        assert_eq!(take_jobs(), vec![Job::KeepMoney(false)]);
+        assert_eq!(answer("possess"), "err raw NPC possession disabled");
+        assert_eq!(answer("unpossess"), "err raw NPC possession disabled");
+        assert!(answer("become other").starts_with("err"));
+        assert!(take_jobs().is_empty());
+        assert_eq!(answer("become lucia"), "ok requested story switch to lucia");
+        assert_eq!(answer("become jason"), "ok requested story switch to jason");
+        assert_eq!(take_jobs(), STORY_CHARACTERS.map(|(_, id)| Job::StorySwitch(id)));
     }
 }
