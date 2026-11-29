@@ -631,6 +631,70 @@ const IMAGE_SIZE: u32 = 0x0b06_d000;
 /// The title's clock (hours, minutes, seconds), by offset from the image start.
 const CLOCK: usize = 0x0ab5_cdd0;
 
+/// Where the player's cash lives: an image offset, then offsets to add after
+/// each pointer read (found by SwaveDump; both stay right across restarts).
+const MONEY: [&[usize]; 2] = [&[0x07ed_55e8, 0x3f8], &[0x07bd_56e0, 0x110, 0xb8]];
+
+/// Cash the menu keeps from dropping, and when it last looked.
+static MONEY_KEPT: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
+
+/// A read of our own memory that fails instead of faulting.
+fn peek<T: Copy + Default>(at: usize) -> Option<T> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut out = T::default();
+    let mut got = 0;
+    // SAFETY: the OS checks the source; the destination is ours.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as _, (&raw mut out).cast(), size_of::<T>(), &mut got)
+    };
+    (ok != 0 && got == size_of::<T>()).then_some(out)
+}
+
+/// A write to our own memory that fails instead of faulting.
+fn poke(at: usize, value: i32) {
+    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: the OS checks the destination.
+    unsafe {
+        WriteProcessMemory(GetCurrentProcess(), at as _, (&raw const value).cast(), 4, std::ptr::null_mut());
+    }
+}
+
+/// The cash cells this run and what each holds (plausible amounts only).
+fn money(base: usize) -> Vec<(usize, i32)> {
+    MONEY
+        .iter()
+        .filter_map(|chain| {
+            let mut at = base + chain[0];
+            for step in &chain[1..] {
+                at = peek::<usize>(at).filter(|&p| p > 0x10000)? + step;
+            }
+            peek::<i32>(at).filter(|v| (0..=1_000_000_000).contains(v)).map(|v| (at, v))
+        })
+        .collect()
+}
+
+/// Keeps cash from dropping: a purchase is paid back at once, earnings raise
+/// what is kept.
+fn keep_money(base: usize) {
+    let mut kept = MONEY_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((amount, last)) = kept.as_mut() else { return };
+    if last.elapsed() < Duration::from_millis(100) {
+        return;
+    }
+    *last = Instant::now();
+    let cells = money(base);
+    if let Some(top) = cells.iter().map(|c| c.1).max() {
+        *amount = (*amount).max(top);
+    }
+    for (at, value) in cells {
+        if value < *amount {
+            poke(at, *amount);
+        }
+    }
+}
+
 /// The clock held by the menu's freeze, and when it was last put back.
 static HELD: Mutex<Option<([u32; 3], Instant)>> = Mutex::new(None);
 
@@ -640,6 +704,9 @@ fn run_cheats() {
     use victory_gpu::Job;
     let Some(base) = crate::runtime::main_image() else { return };
     let mut jobs = victory_gpu::take_jobs();
+    if !jobs.iter().any(|j| matches!(j, Job::KeepMoney(_) | Job::SetMoney(_))) {
+        keep_money(base);
+    }
     {
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, last)) = held.as_mut()
@@ -673,6 +740,19 @@ fn run_cheats() {
             }
             // SAFETY: a title global the menu knows (weather state).
             Job::Write(at, value) => unsafe { *((base + at as usize) as *mut u32) = value },
+            Job::SetMoney(n) => {
+                let cells = money(base);
+                if cells.is_empty() {
+                    tracing::warn!("mod menu: no cash cell found");
+                }
+                for (at, _) in cells {
+                    poke(at, n);
+                }
+            }
+            Job::KeepMoney(on) => {
+                let now = money(base).iter().map(|c| c.1).max().unwrap_or(0);
+                *MONEY_KEPT.lock().unwrap_or_else(PoisonError::into_inner) = on.then(|| (now, Instant::now()));
+            }
             Job::Freeze(on) => {
                 // SAFETY: the title's clock, three integers.
                 let now = unsafe { *((base + CLOCK) as *const [u32; 3]) };

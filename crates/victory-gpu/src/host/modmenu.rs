@@ -67,7 +67,14 @@ pub enum Job {
     Write(u32, u32),
     /// The clock held where it is now (`true`) or let run.
     Freeze(bool),
+    /// Cash kept from dropping (purchases paid back at once) or not.
+    KeepMoney(bool),
+    /// Cash set to this.
+    SetMoney(i32),
 }
+
+/// Whether cash is kept (as asked; the input thread does the keeping).
+static MONEY_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Jobs asked for and not run yet.
 static ASKED: std::sync::Mutex<Vec<Job>> = std::sync::Mutex::new(Vec::new());
@@ -171,7 +178,7 @@ pub(crate) fn answer(line: &str) -> String {
             let fg = if crate::streamline::framegen_live() { crate::streamline::shown_per_frame().to_string() } else { "none".to_owned() };
             let rep: Vec<String> = repeating().iter().map(u8::to_string).collect();
             let rep = if rep.is_empty() { "none".to_owned() } else { rep.join(",") };
-            format!("ok fps={fps:.1} async={compute} panel={} fpsline={} fg={fg} repeat={rep} freeze={}", u8::from(panel), u8::from(line), u8::from(FROZEN.load(Ordering::Relaxed)))
+            format!("ok fps={fps:.1} async={compute} panel={} fpsline={} fg={fg} repeat={rep} freeze={} money={}", u8::from(panel), u8::from(line), u8::from(FROZEN.load(Ordering::Relaxed)), u8::from(MONEY_KEPT.load(Ordering::Relaxed)))
         }
         (Some("set"), Some(var), value) => {
             const LIVE: [&str; 3] = ["VICTORY_FPS_LINE", "VICTORY_PANEL", "VICTORY_MENU_FRAMEGEN"];
@@ -221,6 +228,21 @@ pub(crate) fn answer(line: &str) -> String {
             ask(&[Job::Freeze(on == "on")]);
             format!("ok freeze {on}")
         }
+        (Some("money"), Some("keep"), Some(on @ ("on" | "off"))) => {
+            MONEY_KEPT.store(on == "on", Ordering::Relaxed);
+            ask(&[Job::KeepMoney(on == "on")]);
+            format!("ok money keep {on}")
+        }
+        (Some("money"), Some("set"), Some(n)) => match n.parse::<i32>() {
+            Ok(n) if n >= 0 => {
+                ask(&[Job::SetMoney(n)]);
+                if MONEY_KEPT.load(Ordering::Relaxed) {
+                    ask(&[Job::KeepMoney(true)]);
+                }
+                format!("ok money {n}")
+            }
+            _ => "err money set <amount>".to_owned(),
+        },
         (Some("weather"), Some("natural"), _) => {
             ask(&[Job::Write(WEATHER_KEPT, u32::MAX), Job::Write(WEATHER_FORCED, u32::MAX)]);
             "ok weather natural".to_owned()
@@ -275,8 +297,14 @@ mod tests {
         answer("wanted max");
         assert_eq!(take_jobs().len(), 1 + 2 + 6);
         assert!(answer("freeze on").starts_with("ok"));
-        assert!(answer("status").ends_with("freeze=1"));
+        assert!(answer("status").contains("freeze=1"));
         assert_eq!(take_jobs(), vec![Job::Freeze(true)]);
         answer("freeze off");
+        take_jobs();
+        assert_eq!(answer("money set 1000000"), "ok money 1000000");
+        assert!(answer("money keep on").starts_with("ok"));
+        assert!(answer("status").ends_with("money=1"));
+        assert_eq!(take_jobs(), vec![Job::SetMoney(1_000_000), Job::KeepMoney(true)]);
+        answer("money keep off");
     }
 }

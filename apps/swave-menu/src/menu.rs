@@ -39,6 +39,8 @@ enum Act {
     Command(&'static str),
     /// The clock held or let run.
     Freeze,
+    /// Cash kept from dropping or not.
+    KeepMoney,
     /// Left/Right picks a weather type, Enter keeps it.
     Weather,
     /// Needs the game's own functions (being mapped).
@@ -115,7 +117,8 @@ static PAGES: [Page; 8] = [
             item("Max wanted (6 stars)", Act::Command("wanted max"), "Straight to six stars."),
             item("Clear wanted", Act::Command("wanted clear"), "Drops every wanted star."),
             item("Never wanted", Act::Repeat(4), "Drops a wanted star twice a second."),
-            item("Add $1,000,000", Act::Soon, SOON),
+            item("Infinite money", Act::KeepMoney, "Everything you buy is paid back at once; what you earn still adds up."),
+            item("Set cash to $1,000,000", Act::Command("money set 1000000"), "Cash to one million (saves keep at most $20,000)."),
             item("Noclip", Act::Soon, SOON),
             item("Teleport to waypoint", Act::Soon, SOON),
             item("Clear worn clothes", Act::Soon, SOON),
@@ -246,6 +249,10 @@ impl Menu {
                     Effect::None
                 }
             },
+            Act::KeepMoney => {
+                self.state.money = !self.state.money;
+                Effect::Send(format!("money keep {}", if self.state.money { "on" } else { "off" }))
+            }
             Act::Freeze => {
                 self.state.freeze = !self.state.freeze;
                 Effect::Send(format!("freeze {}", if self.state.freeze { "on" } else { "off" }))
@@ -292,7 +299,7 @@ impl Menu {
                     self.note = None;
                     return Effect::None;
                 }
-                if matches!(act, Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen | Act::Repeat(_) | Act::Freeze) {
+                if matches!(act, Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen | Act::Repeat(_) | Act::Freeze | Act::KeepMoney) {
                     return self.toggle(act);
                 }
             }
@@ -309,7 +316,7 @@ impl Menu {
                     self.note = Some("Screenshot saved to Pictures\\Swave Mod Menu.".into());
                     return Effect::Send("shot".into());
                 }
-                act @ (Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen | Act::Repeat(_) | Act::Freeze) => return self.toggle(act),
+                act @ (Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen | Act::Repeat(_) | Act::Freeze | Act::KeepMoney) => return self.toggle(act),
                 Act::OpenShots | Act::OpenLogs => {
                     let (var, tail) = if items[sel].act == Act::OpenShots {
                         ("USERPROFILE", "Pictures\\Swave Mod Menu")
@@ -365,6 +372,7 @@ impl Menu {
                     Act::Panel => on_off(self.state.panel),
                     Act::Repeat(n) => on_off(self.state.repeat.contains(&n)),
                     Act::Freeze => on_off(self.state.freeze),
+                    Act::KeepMoney => on_off(self.state.money),
                     Act::Weather => format!("< {} >", self.weather),
                     Act::Command(_) => String::new(),
                     Act::FpsLine => on_off(self.state.fps_line),

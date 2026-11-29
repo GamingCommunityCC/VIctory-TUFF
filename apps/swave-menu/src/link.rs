@@ -25,6 +25,8 @@ pub struct State {
     pub repeat: Vec<u8>,
     /// The clock held.
     pub freeze: bool,
+    /// Cash kept from dropping.
+    pub money: bool,
     /// The game's answer to the last command, if it was an error.
     pub error: Option<String>,
 }
@@ -38,6 +40,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     frame_gen: None,
     repeat: Vec::new(),
     freeze: false,
+    money: false,
     error: None,
 });
 static QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -68,6 +71,7 @@ pub fn parse_status(line: &str, state: &mut State) -> bool {
             Some(("fpsline", v)) => state.fps_line = v == "1",
             Some(("fg", v)) => state.frame_gen = v.parse().ok(),
             Some(("freeze", v)) => state.freeze = v == "1",
+            Some(("money", v)) => state.money = v == "1",
             Some(("repeat", v)) => state.repeat = v.split(',').filter_map(|n| n.parse().ok()).collect(),
             _ => {}
         }
