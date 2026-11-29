@@ -132,6 +132,11 @@ pub(crate) fn twin_refused() {
     }
 }
 
+/// Synthetic resource key representing [`crate::ambient`] `cells`/`points`
+/// persistent UAV buffers shared between Compute (`ambient::after`) and Direct
+/// (`mirror::light`, `ambient::after`).
+const AMBIENT_KEY: usize = usize::MAX - 0x414d;
+
 /// What [`READ`] and [`STATE`] say of a texture a list begins with `first`
 /// and ends with `last`.
 pub(crate) fn holds_of(first: u32, last: u32) -> u8 {
@@ -499,6 +504,7 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
     let mut holds = 0;
     let mut textures = Vec::new();
     let mut buffers_written = Vec::new();
+    let mut has_ambient = false;
     for list in runs {
         let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
         for (key, (usage, copy)) in states.iter() {
@@ -509,6 +515,9 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
             }
         }
         drop(states);
+        if list.has_ambient.load(Relaxed) {
+            has_ambient = true;
+        }
         if !list.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             holds |= TWINS;
         }
@@ -524,6 +533,9 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
                 _ => {}
             }
         }
+    }
+    if has_ambient {
+        textures.push(AMBIENT_KEY);
     }
     textures.sort_unstable();
     textures.dedup();
@@ -1050,6 +1062,28 @@ mod tests {
         assert_eq!(plan.place_at(&Ask { buffers_read: &buf, ..ask(5, COMPUTE_QUEUE) }, Engine::Compute, 5, 0), None);
         let w = plan.place_at(&Ask { buffers_written: &buf, ..ask(6, DIRECT) }, Engine::Direct, 6, 0);
         assert_eq!(w, Some((5, Why::Card)));
+    }
+
+    #[test]
+    fn ambient_lists_serialize_between_compute_and_direct() {
+        let Some(host) = super::super::host() else { return };
+        let compute = host.new_list_of(true).unwrap();
+        let direct = host.new_list().unwrap();
+        compute.note_ambient();
+        direct.note_ambient();
+        let p_c = for_title(COMPUTE_QUEUE, 0, || probe(&[&compute]));
+        let p_d = for_title(DIRECT, 0, || probe(&[&direct]));
+        assert!(p_c.textures.contains(&AMBIENT_KEY));
+        assert!(p_d.textures.contains(&AMBIENT_KEY));
+        let mut plan = Plan::default();
+        let c_ask = ask_of(&p_c, 1, false, false);
+        assert_eq!(plan.place_at(&c_ask, Engine::Compute, 1, 0), None);
+        let d_ask = ask_of(&p_d, 2, false, false);
+        assert_eq!(plan.place_at(&d_ask, Engine::Direct, 2, 0), Some((1, Why::Texture)));
+        compute.close();
+        direct.close();
+        compute.reset();
+        direct.reset();
     }
 
     /// What a compute list names: the non-pixel read alone of the two read

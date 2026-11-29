@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// A pixel program's part in a mirror's view ([`crate::mirror`]).
+    #[cfg(windows)]
+    pub(crate) mirror: Option<crate::mirror::Part>,
     /// The title's own hash of the program, only for a container made from
     /// pieces ([`pieces`]); None for every container the title passed itself.
     #[cfg(windows)]
@@ -144,6 +147,8 @@ fn shader_keyed(stage: &'static str, bytes: std::borrow::Cow<[u8]>, find_program
                 hash: full.to_hex()[..16].to_owned(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(&bytes)).flatten(),
+                #[cfg(windows)]
+                mirror: (stage == "pixel").then(|| crate::mirror::part(&bytes)).flatten(),
                 bakes: stage == "pixel" && bakes(&bytes),
                 #[cfg(windows)]
                 program: find_program.then(|| victory_shader::pieces::program_of_pieces(&bytes)).flatten(),
