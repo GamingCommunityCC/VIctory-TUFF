@@ -755,6 +755,150 @@ fn request_story_switch(base: usize, id: u32) {
     }
 }
 
+/// Jenkins one-at-a-time hash matching RAGE's lowercased wardrobe tags.
+const fn joaat(bytes: &[u8]) -> u32 {
+    let mut h = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = if bytes[i] >= b'A' && bytes[i] <= b'Z' { bytes[i] + 32 } else { bytes[i] };
+        h = h.wrapping_add(b as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// Returns whether a wardrobe item (or an ancestor along `+0x4`) carries `tag_key` with `tag_val`.
+fn wardrobe_has_tag(lookup: extern "C" fn(u8, u32) -> usize, mut item_id: u32, tag_key: u32, tag_val: u32) -> bool {
+    for _ in 0..16 {
+        if item_id == 0 {
+            break;
+        }
+        let rec = lookup(0, item_id);
+        if rec < 0x10000 {
+            break;
+        }
+        let cnt = peek::<u16>(rec + 0x38).unwrap_or(0) as usize;
+        let ptr = peek::<usize>(rec + 0x30).unwrap_or(0);
+        if ptr > 0x10000 && cnt > 0 && cnt < 256 {
+            for idx in 0..cnt {
+                let entry = ptr + idx * 0x18;
+                if peek::<u32>(entry) == Some(tag_key) {
+                    let vcnt = peek::<u32>(entry + 0xc).unwrap_or(0) as usize;
+                    let vptr = peek::<usize>(entry + 0x10).unwrap_or(0);
+                    if vptr > 0x10000 && vcnt > 0 && vcnt <= 64 {
+                        for vi in 0..vcnt {
+                            if peek::<u32>(vptr + vi * 4) == Some(tag_val) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item_id = peek::<u32>(rec + 4).unwrap_or(0);
+    }
+    false
+}
+
+/// Returns whether `cat18` (or `item_id`'s category at `+0x18`) is a top/upper-body garment category.
+fn is_top_garment(lookup: extern "C" fn(u8, u32) -> usize, item_id: u32, cat18: u32) -> bool {
+    const TAG_REGION: u32 = 0xb2d4_d13d;
+    const UPPER: u32 = joaat(b"upper");
+    const TOP_CATS: &[u32] = &[
+        joaat(b"tshirts"),
+        joaat(b"shirts"),
+        joaat(b"tanktops"),
+        joaat(b"hoodies"),
+        joaat(b"jackets"),
+        joaat(b"coats"),
+        joaat(b"vests"),
+        joaat(b"basetops"),
+        joaat(b"sweatshirts"),
+        joaat(b"bras"),
+        joaat(b"lingerie"),
+        joaat(b"fullbody"),
+        0xe067_789f,
+        0x1fa3_2872,
+        0x96b7_9275,
+        0xac64_1c9a,
+        0x596d_bab8,
+        0x9088_52af,
+    ];
+    if wardrobe_has_tag(lookup, item_id, TAG_REGION, UPPER) || TOP_CATS.contains(&cat18) {
+        return true;
+    }
+    let rec = lookup(0, item_id);
+    rec > 0x10000 && peek::<u32>(rec + 0x18).is_some_and(|c| TOP_CATS.contains(&c))
+}
+
+/// Removes worn garments (all or tops only) from the local player ped while keeping head, body, and hair.
+fn clear_clothes(base: usize, tops_only: bool) {
+    const PED_APPEARANCE: usize = 0x00fe_83b0;
+    const WARDROBE_LOOKUP: usize = 0x0006_5fb0;
+    const REMOVE_APPEARANCE_ITEMS: usize = 0x0279_8b60;
+    const TAG_CLASS: u32 = 0x2d49_7cdb;
+    const GARMENT: u32 = joaat(b"garment");
+
+    #[repr(C)]
+    struct ItemVec {
+        cap: u32,
+        len: u32,
+        ptr: *mut [u32; 5],
+    }
+
+    let Some(ped) = peek::<usize>(base + PLAYER).filter(|p| *p > 0x10000) else { return };
+    let Some(handle) = peek::<u32>(ped + 0x9c).filter(|h| *h != 0) else { return };
+
+    // SAFETY: entry points verified against the active game_scarlett_master.exe build;
+    // REMOVE_APPEARANCE_ITEMS takes its own internal locks and clones/updates the live ped outfit.
+    unsafe {
+        let get_info: extern "C" fn(u32) -> usize = std::mem::transmute(base + PED_APPEARANCE);
+        let lookup: extern "C" fn(u8, u32) -> usize = std::mem::transmute(base + WARDROBE_LOOKUP);
+        let remove_items: extern "C" fn(usize, *mut ItemVec) = std::mem::transmute(base + REMOVE_APPEARANCE_ITEMS);
+
+        let info = get_info(handle);
+        if info < 0x10000 {
+            return;
+        }
+        let count = peek::<u32>(info + 0x160).unwrap_or(0).min(256) as usize;
+        let mut to_remove: Vec<[u32; 5]> = Vec::new();
+        for idx in 0..count {
+            let chunk = peek::<usize>(info + 0x168 + (idx / 3) * 8).unwrap_or(0);
+            if chunk < 0x10000 {
+                continue;
+            }
+            let rec8 = peek::<usize>(chunk + (idx % 3) * 0x28 + 8).unwrap_or(0);
+            if rec8 < 0x10000 {
+                continue;
+            }
+            let Some(entry) = peek::<[u32; 5]>(rec8) else { continue };
+            let item_id = entry[0];
+            let cat18 = entry[3];
+            if !wardrobe_has_tag(lookup, item_id, TAG_CLASS, GARMENT) {
+                continue;
+            }
+            if !tops_only || is_top_garment(lookup, item_id, cat18) {
+                to_remove.push(entry);
+            }
+        }
+        if to_remove.is_empty() {
+            tracing::info!(tops_only, "mod menu: no matching garments to clear");
+            return;
+        }
+        let mut vec = ItemVec {
+            cap: to_remove.len() as u32,
+            len: to_remove.len() as u32,
+            ptr: to_remove.as_mut_ptr(),
+        };
+        remove_items(ped, &mut vec);
+        tracing::info!(tops_only, count = to_remove.len(), "mod menu: cleared garments");
+    }
+}
+
 /// The clock held by the menu's freeze, and when it was last put back.
 static HELD: Mutex<Option<([u32; 3], Instant)>> = Mutex::new(None);
 
@@ -815,6 +959,7 @@ fn run_cheats() {
                 *MONEY_KEPT.lock().unwrap_or_else(PoisonError::into_inner) = on.then(|| (now, Instant::now()));
             }
             Job::StorySwitch(id) => request_story_switch(base, id),
+            Job::ClearClothes { tops_only } => clear_clothes(base, tops_only),
             Job::Freeze(on) => {
                 // SAFETY: the title's clock, three integers.
                 let now = unsafe { *((base + CLOCK) as *const [u32; 3]) };

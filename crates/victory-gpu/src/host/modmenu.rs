@@ -75,6 +75,8 @@ pub enum Job {
     SetMoney(i32),
     /// The game's registered story character ID.
     StorySwitch(u32),
+    /// Removes worn clothing items (`tops_only` keeps lower garments & footwear).
+    ClearClothes { tops_only: bool },
 }
 
 const STORY_CHARACTERS: [(&str, u32); 2] = [("lucia", 0xd058_819f), ("jason", 0x072b_3ff4)];
@@ -256,6 +258,15 @@ pub(crate) fn answer(line: &str) -> String {
             ask(&[Job::StorySwitch(id)]);
             format!("ok requested story switch to {name}")
         }
+        (Some("clothes"), Some("clear"), None) => {
+            ask(&[Job::ClearClothes { tops_only: false }]);
+            "ok clearing worn clothes".to_owned()
+        }
+        (Some("clothes"), Some("clear"), Some("tops")) => {
+            ask(&[Job::ClearClothes { tops_only: true }]);
+            "ok clearing top clothes".to_owned()
+        }
+        (Some("clothes"), ..) => "err clothes clear [tops]".to_owned(),
         (Some("possess" | "unpossess"), ..) => "err raw NPC possession disabled".to_owned(),
         (Some("weather"), Some("natural"), _) => {
             ask(&[Job::Write(WEATHER_KEPT, u32::MAX), Job::Write(WEATHER_FORCED, u32::MAX)]);
@@ -328,5 +339,12 @@ mod tests {
         assert_eq!(answer("become lucia"), "ok requested story switch to lucia");
         assert_eq!(answer("become jason"), "ok requested story switch to jason");
         assert_eq!(take_jobs(), STORY_CHARACTERS.map(|(_, id)| Job::StorySwitch(id)));
+        assert_eq!(answer("clothes clear"), "ok clearing worn clothes");
+        assert_eq!(answer("clothes clear tops"), "ok clearing top clothes");
+        assert!(answer("clothes bad").starts_with("err"));
+        assert_eq!(
+            take_jobs(),
+            vec![Job::ClearClothes { tops_only: false }, Job::ClearClothes { tops_only: true }]
+        );
     }
 }
