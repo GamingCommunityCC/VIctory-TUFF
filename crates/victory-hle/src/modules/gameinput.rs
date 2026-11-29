@@ -695,6 +695,44 @@ fn keep_money(base: usize) {
     }
 }
 
+/// The entity pool (records of 0x100 bytes: +0x70 position, +0x9c handle),
+/// the lookup that finds a handle's person part (0 when not a person), and
+/// the hand-over of player control `(record, 2)`; offsets from the image start.
+const POOL: usize = 0x0abb_6918;
+const PERSON_PART: usize = 0x04e7_26b0;
+const TAKE_CONTROL: usize = 0x056f_aca0;
+
+/// Who the player was before the menu handed control away: record, handle.
+static ORIGINAL: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+
+/// The nearest live person record other than the player, within 50 m.
+fn nearest_person(base: usize) -> Option<usize> {
+    let pool = peek::<usize>(base + POOL).filter(|&p| p > 0x10000)?;
+    let head = peek::<[u64; 7]>(pool)?;
+    let (records, stride, count, flags, mask) =
+        (head[0] as usize, head[1] as u32 as usize, (head[1] >> 32) as usize, head[5] as usize, head[6] as u32);
+    let player = peek::<usize>(base + PLAYER)?;
+    let at = peek::<[f32; 3]>(player + 0x70)?;
+    // SAFETY: the title's own pure lookup, one integer in.
+    let person: extern "C" fn(u32) -> usize = unsafe { std::mem::transmute(base + PERSON_PART) };
+    let mut best = None;
+    for i in 0..count.min(4096) {
+        if !peek::<u32>(flags + 4 * i)? & mask != 0 {
+            continue;
+        }
+        let record = records + i * stride;
+        if record == player {
+            continue;
+        }
+        let (Some(handle), Some(p)) = (peek::<u32>(record + 0x9c), peek::<[f32; 3]>(record + 0x70)) else { continue };
+        let d = (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2);
+        if d < 50.0 * 50.0 && best.is_none_or(|(b, _)| d < b) && person(handle) != 0 {
+            best = Some((d, record));
+        }
+    }
+    best.map(|b| b.1)
+}
+
 /// The clock held by the menu's freeze, and when it was last put back.
 static HELD: Mutex<Option<([u32; 3], Instant)>> = Mutex::new(None);
 
@@ -752,6 +790,31 @@ fn run_cheats() {
             Job::KeepMoney(on) => {
                 let now = money(base).iter().map(|c| c.1).max().unwrap_or(0);
                 *MONEY_KEPT.lock().unwrap_or_else(PoisonError::into_inner) = on.then(|| (now, Instant::now()));
+            }
+            Job::Possess => {
+                let Some(to) = nearest_person(base) else {
+                    tracing::warn!("mod menu: nobody within 50 m to play as");
+                    continue;
+                };
+                let mut original = ORIGINAL.lock().unwrap_or_else(PoisonError::into_inner);
+                if original.is_none() {
+                    // SAFETY: the player global, checked set above.
+                    let me = unsafe { *((base + PLAYER) as *const usize) };
+                    *original = peek::<u32>(me + 0x9c).map(|h| (me, h));
+                }
+                // SAFETY: the title's own hand-over of player control.
+                let take: extern "C" fn(usize, u64) = unsafe { std::mem::transmute(base + TAKE_CONTROL) };
+                take(to, 2);
+            }
+            Job::Unpossess => {
+                let Some((me, handle)) = ORIGINAL.lock().unwrap_or_else(PoisonError::into_inner).take() else { continue };
+                if peek::<u32>(me + 0x9c) != Some(handle) {
+                    tracing::warn!("mod menu: your own character is gone; staying as this one");
+                    continue;
+                }
+                // SAFETY: as for Possess, back to the record we came from.
+                let take: extern "C" fn(usize, u64) = unsafe { std::mem::transmute(base + TAKE_CONTROL) };
+                take(me, 2);
             }
             Job::Freeze(on) => {
                 // SAFETY: the title's clock, three integers.

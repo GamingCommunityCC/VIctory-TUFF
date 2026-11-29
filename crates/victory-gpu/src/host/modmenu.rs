@@ -15,7 +15,9 @@
 //!   heal on repeat, never wanted is wanted-down on repeat);
 //! - `wanted max|clear`: six stars, or none;
 //! - `time <h> [m]`: the clock set; `freeze on|off`: the clock held or not;
-//! - `weather <0-167>|natural`: one weather type kept, or the natural cycle.
+//! - `weather <0-167>|natural`: one weather type kept, or the natural cycle;
+//! - `money keep on|off`, `money set <n>`: purchases paid back, cash set;
+//! - `possess`, `unpossess`: play as the nearest person, back to yourself.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -71,6 +73,10 @@ pub enum Job {
     KeepMoney(bool),
     /// Cash set to this.
     SetMoney(i32),
+    /// Control handed to the nearest other person.
+    Possess,
+    /// Control back to who the player was before the first [`Job::Possess`].
+    Unpossess,
 }
 
 /// Whether cash is kept (as asked; the input thread does the keeping).
@@ -243,6 +249,14 @@ pub(crate) fn answer(line: &str) -> String {
             }
             _ => "err money set <amount>".to_owned(),
         },
+        (Some("possess"), ..) => {
+            ask(&[Job::Possess]);
+            "ok possess".to_owned()
+        }
+        (Some("unpossess"), ..) => {
+            ask(&[Job::Unpossess]);
+            "ok unpossess".to_owned()
+        }
         (Some("weather"), Some("natural"), _) => {
             ask(&[Job::Write(WEATHER_KEPT, u32::MAX), Job::Write(WEATHER_FORCED, u32::MAX)]);
             "ok weather natural".to_owned()
