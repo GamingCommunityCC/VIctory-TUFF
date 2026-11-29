@@ -148,6 +148,33 @@ fn write_preferences<'a>(
     std::fs::write(path, text)
 }
 
+/// A setting the build reads at each use, changed in this run at once (the F1
+/// menu's live items, and the Swave mod menu's).
+pub(crate) fn set_live(var: &str, value: &str) {
+    // SAFETY: the variables changed here are read by this build with
+    // std::env::var at each use; Windows' environment block is locked by
+    // the process heap's routines, and std holds its own lock.
+    unsafe {
+        if value.is_empty() {
+            std::env::remove_var(var);
+        } else {
+            std::env::set_var(var, value);
+        }
+    }
+    match var {
+        // Off (0) or the frames shown for each one rendered, from the next present on.
+        "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
+        "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
+        "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+        _ => {}
+    }
+}
+
+/// Whether the FPS line and the stats panel are on now.
+pub(crate) fn shown_now() -> (bool, bool) {
+    (fps_line_on().load(Ordering::Relaxed), super::panel::shown().load(Ordering::Relaxed))
+}
+
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
 /// it ready (the launcher asks for that whenever Streamline is there).
 fn live(item: &Item) -> bool {
@@ -554,26 +581,8 @@ impl Menu {
 
     /// A setting the build reads at each use: changed in this run's environment at once.
     fn apply_live(&self, i: usize) {
-        let (var, value) = (ITEMS[i].var, &self.values[i]);
-        // SAFETY: the variables changed here are read by this build with
-        // std::env::var at each use; Windows' environment block is locked by
-        // the process heap's routines, and std holds its own lock.
-        unsafe {
-            if value.is_empty() {
-                std::env::remove_var(var);
-            } else {
-                std::env::set_var(var, value);
-            }
-        }
-        match var {
-            // Off (0) or the frames shown for each one rendered, from the next present on.
-            "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
-            "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
-            "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
-            _ => {}
-        }
+        set_live(ITEMS[i].var, &self.values[i]);
     }
-
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
         let Some(path) = std::env::var_os("VICTORY_MENU_FILE") else {

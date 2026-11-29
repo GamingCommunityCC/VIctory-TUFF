@@ -531,6 +531,7 @@ pub(crate) mod pacing {
 
     pub(crate) fn frame() {
         crate::host::two_queues::ab_frame(crate::draw::drawn());
+        crate::host::modmenu::start();
         let now = Instant::now();
         let spikes = super::spike::on();
         let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());

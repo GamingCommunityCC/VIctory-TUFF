@@ -716,6 +716,12 @@ pub(crate) fn active() -> bool {
 
 static AB_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Turns the compute queue's use on or off from now on (the Swave mod menu;
+/// lists recorded before keep their kind).
+pub(crate) fn set_active(on: bool) {
+    AB_OFF.store(!on, Relaxed);
+}
+
 /// The phase length of `VICTORY_ASYNC_AB` (`None`: no switching).
 fn ab_seconds() -> Option<f64> {
     static SECONDS: OnceLock<Option<f64>> = OnceLock::new();
