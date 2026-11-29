@@ -5,7 +5,7 @@
 > File Explorer: the play logs are in `%LOCALAPPDATA%\victory\logs\`, the newest
 > `play-<date>-<time>-<number>.log`. Copy it right after the problem: only the
 > last few are kept.
->
+> heres the discord, send all of the logs here : https://discord.gg/2eWsNFbhH
 > Also say which GPU, how much RAM, which Windows version (10 or 11) and which
 > settings or launcher option you used.
 
