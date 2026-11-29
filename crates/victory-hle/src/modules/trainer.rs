@@ -39,7 +39,8 @@ const COMP_VEH_POWER: usize = 0x0505_72a0;
 const SET_PED_INFINITE_AMMO_CLIP: usize = 0x04be_0610;
 const GIVE_WEAPON_TO_PED: usize = 0x04be_e580;
 const SET_PED_CAN_RAGDOLL: usize = 0x0451_0230;
-const REMOVE_ALL_PED_WEAPONS: usize = 0x04a7_c530;
+const SET_WEAPON_MGR_FLAG: usize = 0x00a7_c530;
+const CUR_STORY_ID: usize = 0x05cd_08e0;
 
 const CAM_FWD: usize = 0x0a02_cf50;
 const TIMESCALE_GAME: usize = 0x0ab4_9e78;
@@ -106,6 +107,7 @@ struct TrainerState {
     remembered_clothes: BTreeSet<u32>,
     remembered_loaded: bool,
     original_look: Option<SavedPerson>,
+    original_story_id: Option<u32>,
     saved_people: Vec<SavedPerson>,
     cached_vehicles: Vec<(u64, String)>,
     cached_weapons: Vec<(u32, String)>,
@@ -126,6 +128,7 @@ impl Default for TrainerState {
             remembered_clothes: BTreeSet::new(),
             remembered_loaded: false,
             original_look: None,
+            original_story_id: None,
             saved_people: Vec::new(),
             cached_vehicles: Vec::new(),
             cached_weapons: Vec::new(),
@@ -531,6 +534,20 @@ fn apply_look(base: usize, target: &SavedPerson) {
     apply_add_entries(base, ped, &target.items);
 }
 
+fn capture_original_state(base: usize, ped: usize, st: &mut TrainerState) {
+    if st.original_look.is_none() {
+        st.original_look = snapshot_current_look(base, ped, "Yourself".to_owned());
+    }
+    if st.original_story_id.is_none() {
+        // SAFETY: CUR_STORY_ID verified (`0x05cd_08e0`).
+        let cur: extern "C" fn() -> u32 = unsafe { std::mem::transmute(base + CUR_STORY_ID) };
+        let id = cur();
+        if id != 0 {
+            st.original_story_id = Some(id);
+        }
+    }
+}
+
 fn save_nearest_person(base: usize) {
     let Some(ped) = ped_ptr(base) else { return };
     let Some(npc) = find_nearest_npc(base, ped) else {
@@ -538,9 +555,7 @@ fn save_nearest_person(base: usize) {
         return;
     };
     let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    if st.original_look.is_none() {
-        st.original_look = snapshot_current_look(base, ped, "Yourself".to_owned());
-    }
+    capture_original_state(base, ped, &mut st);
     let idx = st.saved_people.len() + 1;
     if let Some(person) = snapshot_current_look(base, npc, format!("Person {idx}")) {
         st.saved_people.push(person);
@@ -552,9 +567,7 @@ fn apply_saved_person(base: usize, idx: usize) {
     let Some(ped) = ped_ptr(base) else { return };
     let target = {
         let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-        if st.original_look.is_none() {
-            st.original_look = snapshot_current_look(base, ped, "Yourself".to_owned());
-        }
+        capture_original_state(base, ped, &mut st);
         st.saved_people.get(idx).cloned()
     };
     if let Some(person) = target {
@@ -565,10 +578,8 @@ fn apply_saved_person(base: usize, idx: usize) {
 fn become_mandy(base: usize) {
     {
         let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-        if st.original_look.is_none()
-            && let Some(ped) = ped_ptr(base)
-        {
-            st.original_look = snapshot_current_look(base, ped, "Yourself".to_owned());
+        if let Some(ped) = ped_ptr(base) {
+            capture_original_state(base, ped, &mut st);
         }
     }
     // Check if Mandy is registered as a story profile; otherwise try setting her wardrobe preset if loaded in scene.
@@ -577,11 +588,15 @@ fn become_mandy(base: usize) {
 }
 
 fn back_to_yourself(base: usize) {
-    let orig = {
+    let (orig, orig_story) = {
         let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-        st.original_look.take()
+        (st.original_look.take(), st.original_story_id.take())
     };
-    super::gameinput::request_story_switch(base, LUCIA_STORY_ID);
+    let cur_fn: extern "C" fn() -> u32 = unsafe { std::mem::transmute(base + CUR_STORY_ID) };
+    let target_story = orig_story.unwrap_or(LUCIA_STORY_ID);
+    if cur_fn() != target_story {
+        super::gameinput::request_story_switch(base, target_story);
+    }
     if let Some(look) = orig {
         apply_look(base, &look);
     }
@@ -956,8 +971,8 @@ pub fn handle_job(base: usize, job: Job) {
                     let wpn_comp: extern "C" fn(u32) -> usize = std::mem::transmute(base + COMP_WPN);
                     let mgr = wpn_comp(h);
                     if mgr > 0x10000 {
-                        let clear: extern "C" fn(usize, u32, u32) = std::mem::transmute(base + REMOVE_ALL_PED_WEAPONS);
-                        clear(mgr, 5, 0);
+                        let set_flag: extern "C" fn(usize, u32, u8) = std::mem::transmute(base + SET_WEAPON_MGR_FLAG);
+                        set_flag(mgr, 5, 0);
                     }
                 }
             }
@@ -1007,7 +1022,7 @@ fn apply_immediate_toggle(base: usize, feat: Feature, on: bool) {
                 let wpn_comp: extern "C" fn(u32) -> usize = std::mem::transmute(base + COMP_WPN);
                 let mgr = wpn_comp(h);
                 if mgr > 0x10000 {
-                    let set_flag: extern "C" fn(usize, u32, u8) = std::mem::transmute(base + REMOVE_ALL_PED_WEAPONS);
+                    let set_flag: extern "C" fn(usize, u32, u8) = std::mem::transmute(base + SET_WEAPON_MGR_FLAG);
                     set_flag(mgr, 2, u8::from(on));
                 }
             }
@@ -1136,6 +1151,12 @@ pub fn tick(base: usize) {
             unsafe {
                 let inf: extern "C" fn(usize, u8) = std::mem::transmute(base + SET_PED_INFINITE_AMMO_CLIP);
                 inf(ped, 1);
+                let wpn_comp: extern "C" fn(u32) -> usize = std::mem::transmute(base + COMP_WPN);
+                let mgr = wpn_comp(h);
+                if mgr > 0x10000 {
+                    let set_flag: extern "C" fn(usize, u32, u8) = std::mem::transmute(base + SET_WEAPON_MGR_FLAG);
+                    set_flag(mgr, 2, 1);
+                }
             }
         }
         if has_feat(bits, Feature::InfStamina) {
