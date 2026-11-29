@@ -740,7 +740,7 @@ fn nearest_person(base: usize) -> Option<usize> {
 
 /// The title's model lookup `(hash, *index, 0) -> model`, model request
 /// `(request, index)`, loaded check `(request) -> bool`, release `(request)`,
-/// spawn parameters set-up `(params)`, spawn `(callbacks, callbacks, params)`
+/// spawn parameters set-up `(params)`, spawn `(callbacks, callbacks, params, 32 zero bytes)`
 /// and the parameters' clean-up pair; offsets from the image start.
 const MODEL_LOOKUP: usize = 0x000b_f810;
 const MODEL_REQUEST: usize = 0x03b2_5440;
@@ -826,8 +826,11 @@ fn become_step(base: usize) {
         let mut context = [0u64; 2];
         let mut first = [context.as_mut_ptr() as usize, at(NOTHING), at(NOTHING), at(NOTHING)];
         let mut second = [context.as_mut_ptr() as usize + 8, at(NOTHING), at(NOTHING), at(NOTHING)];
-        let spawn: extern "C" fn(*mut usize, *mut usize, *mut u8) -> u32 = unsafe { std::mem::transmute(at(SPAWN)) };
-        let id = spawn(first.as_mut_ptr(), second.as_mut_ptr(), p);
+        // The fourth argument: 32 bytes its callers zero.
+        let mut extra = [0u64; 4];
+        let spawn: extern "C" fn(*mut usize, *mut usize, *mut u8, *mut u64) -> u32 =
+            unsafe { std::mem::transmute(at(SPAWN)) };
+        let id = spawn(first.as_mut_ptr(), second.as_mut_ptr(), p, extra.as_mut_ptr());
         // SAFETY: inside the block; the clean-up the title runs after a spawn.
         unsafe { *(p.add(0x350) as *mut u64) = 0x16 };
         let done_a: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(at(SPAWN_DONE_A)) };
