@@ -46,9 +46,11 @@ mod book;
 mod heap_marks;
 #[cfg(windows)]
 mod host;
-/// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
+/// A runtime menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// An empty file beside the settings file requests a single launch without shader caches.
+pub const REBUILD_SHADERS_MARKER: &str = "rebuild-shaders-next-launch";
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

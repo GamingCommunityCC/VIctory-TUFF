@@ -378,6 +378,13 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
     );
     let log = log_file(&home.join("logs"))?;
+    match std::fs::remove_file(home.join(victory_hle::modules::d3d12x::REBUILD_SHADERS_MARKER)) {
+        Ok(()) => {
+            s.insert("VICTORY_REBUILD_SHADERS".to_owned(), "1".to_owned());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("Could not consume the shader rebuild request: {e}"),
+    }
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
     std::fs::write(&log, format!("# console={console} build=release switches: {}\n", line.join(" ")))

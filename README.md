@@ -165,6 +165,11 @@ Everything else (the F1 menu, F3 stats, controls, DLSS, frame generation, the
 other switches) is as in
 [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA#quick-start-how-to-run-it).
 
+Press **Insert** in the game window to open the debug menu. Use the arrow
+keys and Enter or click an action. The menu can toggle the FPS counter and
+graphics stats, log a graphics snapshot, or queue one launch that rebuilds
+shader translations and pipelines while leaving the existing cache on disk.
+
 ## The switches this fork adds
 
 | Switch | What |

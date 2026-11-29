@@ -78,6 +78,8 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+pub use victory_gpu::REBUILD_SHADERS_MARKER;
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

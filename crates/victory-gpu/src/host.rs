@@ -10774,7 +10774,7 @@ impl Host {
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
-            p.menu.frame();
+            p.menu.frame(self, p.hwnd, (width, height));
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]

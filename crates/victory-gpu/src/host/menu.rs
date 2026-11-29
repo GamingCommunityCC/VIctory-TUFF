@@ -21,10 +21,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_INSERT, VK_LBUTTON, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -85,6 +88,12 @@ const ITEMS: &[Item] = &[
 ];
 /// The lines after the settings.
 const ACTIONS: [&str; 4] = ["SAVE AND RESTART NOW", "SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
+const DEBUG_ACTIONS: [&str; 5] = ["FPS COUNTER", "GRAPHICS STATS PANEL", "LOG GRAPHICS SNAPSHOT", "REBUILD SHADERS ON NEXT LAUNCH", "CLOSE"];
+
+enum Input {
+    Key(u16),
+    Click(POINT),
+}
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
@@ -130,11 +139,11 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 
 /// Keys pressed, gathered on a thread of their own every 10 ms: a frame
 /// lasts 50 ms and more, and a short press would fall between two frames.
-fn keys() -> &'static Mutex<Vec<u16>> {
-    static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+fn keys() -> &'static Mutex<Vec<Input>> {
+    static KEYS: OnceLock<Mutex<Vec<Input>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+            const WATCHED: [u16; 9] = [VK_F1, VK_INSERT, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON];
             let mut was = [false; WATCHED.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
@@ -145,8 +154,17 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                 for (i, &vk) in WATCHED.iter().enumerate() {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-                    if down && !was[i] {
-                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                    if down && !was[i] && (matches!(vk, VK_F1 | VK_INSERT) || crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)) {
+                        let input = if vk == VK_LBUTTON {
+                            let mut point = POINT::default();
+                            // SAFETY: room for the pixel position.
+                            unsafe { GetCursorPos(&mut point) }.ok().map(|_| Input::Click(point))
+                        } else {
+                            Some(Input::Key(vk))
+                        };
+                        if let Some(input) = input {
+                            keys().lock().unwrap_or_else(|e| e.into_inner()).push(input);
+                        }
                     }
                     was[i] = down;
                 }
@@ -159,6 +177,21 @@ fn keys() -> &'static Mutex<Vec<u16>> {
 /// The box's size in pixels.
 const fn size(scale: u32) -> (u32, u32) {
     ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
+}
+
+fn debug_row(point: (u32, u32), (width, height): (u32, u32)) -> Option<usize> {
+    let scale = (height / 540).max(1);
+    let (box_w, box_h) = size(scale);
+    let w = box_w.min(width);
+    let h = box_h.min(height);
+    let x = point.0.checked_sub((width - w) / 2)?;
+    let y = point.1.checked_sub((height - h) / 2)?;
+    if x >= w || y >= h {
+        return None;
+    }
+    let row = (y / scale).checked_sub(RIM)? / CELL.1;
+    let action = row.checked_sub(3)? as usize;
+    (action < DEBUG_ACTIONS.len()).then_some(action)
 }
 
 fn lit(lines: &[String], x: u32, y: u32) -> bool {
@@ -255,6 +288,8 @@ pub(super) struct Menu {
     started: Vec<String>,
     /// The line picked: an item, or an action after them.
     at: usize,
+    debug_open: bool,
+    debug_at: usize,
     note: String,
     changed: bool,
     /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
@@ -272,7 +307,7 @@ impl Menu {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false }
+        Menu { started: values.clone(), values, at: 0, debug_open: false, debug_at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false }
     }
 
     fn open() -> bool {
@@ -280,6 +315,9 @@ impl Menu {
     }
 
     fn lines(&self) -> Vec<String> {
+        if self.debug_open {
+            return self.debug_lines();
+        }
         let total = ITEMS.len() + ACTIONS.len();
         let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
@@ -305,6 +343,60 @@ impl Menu {
         out.push(String::new());
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out
+    }
+
+    fn debug_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            "VICTORY DEBUG                     INSERT OR ESC CLOSES".to_owned(),
+            "UP/DOWN AND ENTER OR CLICK".to_owned(),
+            String::new(),
+        ];
+        for (row, action) in DEBUG_ACTIONS.iter().enumerate() {
+            let cursor = if row == self.debug_at { '>' } else { ' ' };
+            let on = match row {
+                0 => Some(fps_line_on().load(Ordering::Relaxed)),
+                1 => Some(super::panel::shown().load(Ordering::Relaxed)),
+                _ => None,
+            };
+            let state = on.map_or("", |on| if on { "  ON" } else { "  OFF" });
+            lines.push(format!("{cursor} {action}{state}"));
+        }
+        lines.push(String::new());
+        lines.push(self.note.clone());
+        lines
+    }
+
+    fn activate_debug(&mut self, host: &Host) {
+        match self.debug_at {
+            0 => { fps_line_on().fetch_xor(true, Ordering::Relaxed); }
+            1 => { super::panel::shown().fetch_xor(true, Ordering::Relaxed); }
+            2 => {
+                let (shader_hits, shader_misses) = crate::shader_cache::counts();
+                let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+                tracing::warn!(fps, shader_hits, shader_misses, video_memory_bytes = ?host.video_memory(), "graphics snapshot requested from the debug menu");
+                self.note = "SNAPSHOT WRITTEN TO THE SESSION LOG".to_owned();
+            }
+            3 => {
+                self.note = match std::env::var_os("VICTORY_MENU_FILE") {
+                    Some(settings) => {
+                        let marker = std::path::PathBuf::from(settings).with_file_name(crate::REBUILD_SHADERS_MARKER);
+                        match std::fs::write(marker, []) {
+                            Ok(()) => "REBUILD QUEUED. EXIT NORMALLY AND LAUNCH AGAIN",
+                            Err(e) => {
+                                tracing::warn!(error = %e, "could not schedule a shader rebuild");
+                                "COULD NOT SCHEDULE A REBUILD"
+                            }
+                        }
+                    }
+                    None => "START WITH VICTORY PLAY TO SCHEDULE A REBUILD",
+                }.to_owned();
+            }
+            _ => {
+                self.debug_open = false;
+                crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+            }
+        }
+        self.changed = true;
     }
 
     /// Changes item `i` by `step` (+1 / -1) through its values.
@@ -423,21 +515,57 @@ impl Menu {
     }
 
     /// A frame was presented: the keys pressed since the last one.
-    pub(super) fn frame(&mut self) {
+    pub(super) fn frame(&mut self, host: &Host, hwnd: HWND, frame_size: (u32, u32)) {
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
         if pressed.is_empty() {
             return;
         }
         let total = ITEMS.len() + ACTIONS.len();
-        for vk in pressed {
+        for input in pressed {
+            let vk = match input {
+                Input::Key(vk) => vk,
+                Input::Click(mut point) => {
+                    if self.debug_open {
+                        let mut client = RECT::default();
+                        // SAFETY: the presenter's window and room for both outputs.
+                        if unsafe { ScreenToClient(hwnd, &mut point).as_bool() && GetClientRect(hwnd, &mut client).is_ok() }
+                            && client.right > 0
+                            && client.bottom > 0
+                            && (0..client.right).contains(&point.x)
+                            && (0..client.bottom).contains(&point.y)
+                        {
+                            let x = (i64::from(point.x) * i64::from(frame_size.0) / i64::from(client.right)) as u32;
+                            let y = (i64::from(point.y) * i64::from(frame_size.1) / i64::from(client.bottom)) as u32;
+                            if let Some(row) = debug_row((x, y), frame_size) {
+                                self.debug_at = row;
+                                self.activate_debug(host);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
             let open = Self::open();
-            if vk == VK_F1 || (open && vk == VK_ESCAPE) {
-                crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
+            if matches!(vk, VK_F1 | VK_INSERT) || (open && vk == VK_ESCAPE) {
+                let debug = vk == VK_INSERT;
+                let shown = vk != VK_ESCAPE && (!open || self.debug_open != debug);
+                self.debug_open = shown && debug;
+                crate::SETTINGS_MENU_OPEN.store(shown, Ordering::Relaxed);
                 self.note.clear();
                 self.changed = true;
                 continue;
             }
             if !open {
+                continue;
+            }
+            if self.debug_open {
+                match vk {
+                    VK_UP => self.debug_at = (self.debug_at + DEBUG_ACTIONS.len() - 1) % DEBUG_ACTIONS.len(),
+                    VK_DOWN => self.debug_at = (self.debug_at + 1) % DEBUG_ACTIONS.len(),
+                    VK_RETURN => self.activate_debug(host),
+                    _ => {}
+                }
+                self.changed = true;
                 continue;
             }
             match vk {
@@ -539,22 +667,47 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, debug_open: false, debug_at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
         menu.started = menu.values.clone();
-        for at in 0..ITEMS.len() + ACTIONS.len() {
-            menu.at = at;
-            for line in menu.lines() {
+        let check = |lines: Vec<String>| {
+            for line in lines {
                 assert!(line.len() <= COLUMNS as usize, "{line}");
                 for c in line.bytes() {
                     assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
                 }
             }
+        };
+        for at in 0..ITEMS.len() + ACTIONS.len() {
+            menu.at = at;
+            check(menu.lines());
+        }
+        menu.debug_open = true;
+        for row in 0..DEBUG_ACTIONS.len() {
+            menu.debug_at = row;
+            check(menu.lines());
+        }
+    }
+
+    #[test]
+    fn only_debug_action_rows_receive_clicks() {
+        for (width, height) in [(640, 480), (1920, 1080), (2560, 1440)] {
+            let scale = (height / 540).max(1);
+            let (w, h) = size(scale);
+            let top = (height - h) / 2;
+            let left = (width - w) / 2;
+            let y = |row| top + (RIM + row * CELL.1) * scale;
+            assert_eq!(debug_row((left - 1, y(3)), (width, height)), None);
+            assert_eq!(debug_row((left, y(2)), (width, height)), None);
+            for row in 0..DEBUG_ACTIONS.len() {
+                assert_eq!(debug_row((width / 2, y(3 + row as u32)), (width, height)), Some(row));
+            }
+            assert_eq!(debug_row((left, y(3 + DEBUG_ACTIONS.len() as u32)), (width, height)), None);
         }
     }
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, debug_open: false, debug_at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
