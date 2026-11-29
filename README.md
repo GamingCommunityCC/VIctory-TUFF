@@ -114,6 +114,14 @@ frame generation 2x.
 
 What is known to be wrong:
 
+- **Keep the decal heap's defrag left out.** Both NVIDIA graphics exceptions
+  seen on this PC (nvlddmkm event 14, code `0x02575b7c`, then a GPU reset)
+  came in sessions where `VICTORY_LEAVE_OUT` had been set without
+  `02384a60fda6f2d0` (`CS_DefragHeap_ComputeRelocations`, translated for
+  32-lane cards through waves that wait for each other by spinning), and none
+  in the days before. It also costs up to 12 ms of the card a frame. The
+  default (`02384a60fda6f2d0,731a39171b568298`) leaves it out; the layer
+  warns in the log if a setting turns it back on.
 - **Async compute is new.** It runs without errors in the measured runs, but it
   is off by default until more runs show it is safe and faster.
 - **The city is still slow.** The cost per draw (about 3 µs) and the copies of

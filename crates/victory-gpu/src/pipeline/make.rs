@@ -66,14 +66,27 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        std::env::var("VICTORY_LEAVE_OUT")
+        let asked = std::env::var("VICTORY_LEAVE_OUT").ok();
+        let hashes: Vec<String> = asked
+            .as_deref()
             .unwrap_or_default()
             .split(',')
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect()
+            .collect();
+        if asked.is_some() && !hashes.iter().any(|h| h == DEFRAG) {
+            tracing::warn!(
+                "the decal heap's defrag runs (VICTORY_LEAVE_OUT without {DEFRAG}): on an RTX 4070 SUPER both NVIDIA \
+                 graphics exceptions seen (nvlddmkm event 14, 0x02575b7c, then a TDR; 2026-11-28 and -29) came in sessions \
+                 with it, none in the days without it, and it takes up to 12 ms of the card a frame"
+            );
+        }
+        hashes
     })
 }
+
+/// The decal heap's `CS_DefragHeap_ComputeRelocations` ([`leave_out`]).
+const DEFRAG: &str = "02384a60fda6f2d0";
 
 /// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
 /// and `_Tiled_LocalLights`, GTA VI 1.0.2.1): programs of one 64-lane wave a group, which a
