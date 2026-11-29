@@ -56,11 +56,15 @@ This fork goes after these one at a time, and measures each change.
   the layer lands flights by, each queue signals its own fence with it, and
   "has the card run everything up to here" is answered from both
   (`crates/victory-gpu/src/host/engines.rs`).
-- **Waits only where something is shared.** The compute queue starts behind
-  everything sent to the direct queue before it. The direct queue waits for the
-  compute queue only where the plan finds a reason: copies in the card's
-  memory, steps on the card, a texture both name, a memory value a compute
-  flight writes, the present (`crates/victory-gpu/src/host/two_queues.rs`).
+- **Waits only where something is shared.** Each queue waits for the other
+  only where the plan finds a reason: copies in the card's memory, steps on
+  the card, a texture both name, a memory value a flight of the other queue
+  writes, the present (`crates/victory-gpu/src/host/two_queues.rs`). The
+  layer's own lazy uploads (textures, title buffers) keep the one queue's
+  order: an upload waits for everything the other queue has in the air, and
+  a submission waits for the other queue's last uploads
+  (`crates/victory-gpu/src/host/engines.rs`). The compare of copies in the
+  card's memory runs on the compute queue behind its submission.
 - **A/B in one run**: `VICTORY_ASYNC_AB=30` switches the compute queue on and
   off every 30 s and logs each phase's frame rate, lows and time per draw, so
   one play session compares both in the same scenes.
