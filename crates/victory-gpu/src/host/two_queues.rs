@@ -452,9 +452,9 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
     let mut textures = Vec::new();
     for list in runs {
         let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
-        for (key, (first, last, copy)) in states.iter() {
+        for (key, (usage, copy)) in states.iter() {
             textures.push(*key);
-            holds |= holds_of(*first, *last);
+            holds |= holds_of(usage.first, usage.last);
             if copy.state.load(Relaxed) & !COMPUTE_STATES != 0 {
                 holds |= NOW;
             }
@@ -791,6 +791,16 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_uninterrupted_compute_reads_can_keep_both_shader_read_states() {
+        let mut usage = super::super::ListTextureStates::new(0x40);
+        assert_eq!(usage.record(0x40), None);
+        assert!(usage.only_compute_reads());
+        assert_eq!(usage.record(0x8), Some(0x40));
+        assert_eq!(usage.record(0x40), Some(0x8));
+        assert!(!usage.only_compute_reads());
+    }
 
     fn ask(number: u64, title: Option<u32>) -> Ask<'static> {
         Ask {

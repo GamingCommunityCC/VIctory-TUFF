@@ -1503,10 +1503,29 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States = std::collections::HashMap<
-    usize,
-    (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
->;
+type States = std::collections::HashMap<usize, (ListTextureStates, std::sync::Arc<crate::resource::HostTexture>)>;
+
+struct ListTextureStates {
+    first: u32,
+    last: u32,
+    transitioned: bool,
+}
+
+impl ListTextureStates {
+    fn new(state: u32) -> Self {
+        Self { first: state, last: state, transitioned: false }
+    }
+
+    fn record(&mut self, wanted: u32) -> Option<u32> {
+        let before = std::mem::replace(&mut self.last, wanted);
+        self.transitioned |= before != wanted;
+        (before != wanted).then_some(before)
+    }
+
+    fn only_compute_reads(&self) -> bool {
+        self.first == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32 && !self.transitioned
+    }
+}
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -7323,16 +7342,16 @@ impl HostList {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                v.insert((ListTextureStates::new(wanted), copy));
                 self.changed_something();
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                if before != wanted {
+                let before = o.get_mut().0.record(wanted);
+                if before.is_some() {
                     self.changed_something();
                 }
-                (before != wanted).then_some((texture, before))
+                before.map(|state| (texture, state))
             }
         }
     }
@@ -7347,13 +7366,10 @@ impl HostList {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy.clone()));
+                v.insert((ListTextureStates::new(wanted), copy.clone()));
                 None
             }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                (before != wanted).then_some(before)
-            }
+            std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().0.record(wanted),
         };
         drop(states);
         if let Some(before) = before {
@@ -7686,29 +7702,26 @@ impl HostList {
             ups[at].push(up);
             copying.insert(key, COPY_DEST);
         }
-        for (key, (first, last, copy)) in states.iter() {
+        for (key, (usage, copy)) in states.iter() {
             // A compute list that only reads a colour texture the direct
             // queue left readable by every stage (both read states) reads it
             // as it is: the move to the non-pixel read alone would be a part
             // on the direct queue ahead of it, behind all that queue was
             // given. The texture stays in both read states.
-            const READ: u32 = 0x40;
-            const BOTH_READS: u32 = 0x40 | 0x80;
-            const DEPTH: u32 = 0x2;
             if self.compute
+                && usage.only_compute_reads()
                 && relaxed_reads()
-                && (*first, *last) == (READ, READ)
                 && !copying.contains_key(key)
-                && copy.flags() & DEPTH == 0
-                && copy.state.load(Ordering::Relaxed) == BOTH_READS
+                && copy.flags() & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32 == 0
+                && copy.state.load(Ordering::Relaxed) == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32
             {
                 two_queues::count(two_queues::R_AS_IT_IS);
                 continue;
             }
-            let real = copy.state.swap(*last, Ordering::Relaxed);
+            let real = copy.state.swap(usage.last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
-            if real != *first {
-                barriers[part(real, *first)].push(transition(&copy.texture, host_state(real), host_state(*first)));
+            if real != usage.first {
+                barriers[part(real, usage.first)].push(transition(&copy.texture, host_state(real), host_state(usage.first)));
             }
         }
         drop(states);
