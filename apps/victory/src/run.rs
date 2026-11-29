@@ -39,6 +39,24 @@ fn check_cpu_features() -> Result<()> {
 }
 
 #[cfg(windows)]
+fn rotate_shader_caches(shaders: &Path, backup: &Path) -> Result<()> {
+    let old_shaders = backup.join("shaders");
+    std::fs::rename(shaders, &old_shaders)
+        .with_context(|| format!("back up shaders at {}", shaders.display()))?;
+    let pipelines = shaders.with_file_name("pipelines");
+    match std::fs::rename(&pipelines, backup.join("pipelines")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            std::fs::rename(&old_shaders, shaders).with_context(|| {
+                format!("backing up pipelines failed ({e}) and shaders could not be restored from {}", old_shaders.display())
+            })?;
+            Err(e).context("back up compiled pipelines")
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -135,11 +153,15 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
+    let mut shaders = cfg.cache_subdir("shaders")?;
     if std::env::var_os("VICTORY_REBUILD_SHADERS").is_some_and(|v| v == "1") {
-        println!("Rebuilding shader translations and pipelines for this run.");
-    } else {
-        victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+        let backup = cfg.cache_subdir(&format!("pre-rebuild-{stamp}-{}", std::process::id()))?;
+        rotate_shader_caches(&shaders, &backup)?;
+        shaders = cfg.cache_subdir("shaders")?;
+        println!("Rebuilding shaders and pipelines. Previous caches: {}", backup.display());
     }
+    victory_hle::modules::d3d12x::use_shader_cache(shaders);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the

@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_INSERT, VK_LBUTTON, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F1, VK_INSERT, VK_LBUTTON, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -88,7 +88,26 @@ const ITEMS: &[Item] = &[
 ];
 /// The lines after the settings.
 const ACTIONS: [&str; 4] = ["SAVE AND RESTART NOW", "SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
-const DEBUG_ACTIONS: [&str; 5] = ["FPS COUNTER", "GRAPHICS STATS PANEL", "LOG GRAPHICS SNAPSHOT", "REBUILD SHADERS ON NEXT LAUNCH", "CLOSE"];
+const TRAINER_PAGES: [&str; 7] = ["SPAWN VEHICLE", "PLAYER", "VEHICLE", "WEAPONS", "WORLD", "DEBUG", "UNLOAD"];
+const DEBUG_PAGE: usize = 5;
+const DEBUG_ACTIONS: [&str; 6] = ["FPS COUNTER", "GRAPHICS STATS PANEL", "LOG GRAPHICS SNAPSHOT", "REBUILD SHADERS", "ASYNC COMPUTE", "BACK"];
+const DEBUG_HELP: [&str; 6] = [
+    "SHOW THE REAL FRAME RATE",
+    "SHOW RENDERER AND MEMORY STATS",
+    "WRITE RENDERER COUNTERS TO THE SESSION LOG",
+    "REBUILD THE CACHE ON THE NEXT LAUNCH",
+    "CHANGE THE QUEUE SETTING FOR NEXT LAUNCH",
+    "RETURN TO THE TRAINER HOME",
+];
+const TRAINER_LINES: u32 = 12;
+const TRAINER_COLUMNS: u32 = 47;
+
+#[derive(Clone, Copy)]
+enum TrainerPage {
+    Home,
+    Category(usize),
+    Unload,
+}
 
 enum Input {
     Key(u16),
@@ -97,6 +116,36 @@ enum Input {
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
+}
+
+fn on_label(on: bool) -> &'static str {
+    if on { "ON" } else { "OFF" }
+}
+
+fn write_preferences<'a>(
+    path: &std::ffi::OsStr,
+    updates: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> std::io::Result<()> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut kept: Vec<_> = existing
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim(), value.trim()))
+        .filter(|(key, _)| key.starts_with("VICTORY_"))
+        .collect();
+    for (key, value) in updates {
+        kept.retain(|(k, _)| *k != key);
+        kept.push((key, value));
+    }
+    let mut text = String::from("# VIctory menu settings (an empty value: unset).\r\n");
+    for (key, value) in kept {
+        text.push_str(&format!("{key}={value}\r\n"));
+    }
+    std::fs::write(path, text)
 }
 
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
@@ -143,7 +192,7 @@ fn keys() -> &'static Mutex<Vec<Input>> {
     static KEYS: OnceLock<Mutex<Vec<Input>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 9] = [VK_F1, VK_INSERT, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON];
+            const WATCHED: [u16; 10] = [VK_F1, VK_INSERT, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_BACK, VK_LBUTTON];
             let mut was = [false; WATCHED.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
@@ -179,19 +228,24 @@ const fn size(scale: u32) -> (u32, u32) {
     ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
 }
 
-fn debug_row(point: (u32, u32), (width, height): (u32, u32)) -> Option<usize> {
+fn trainer_box((width, height): (u32, u32)) -> (u32, u32, u32, u32) {
     let scale = (height / 540).max(1);
-    let (box_w, box_h) = size(scale);
-    let w = box_w.min(width);
-    let h = box_h.min(height);
-    let x = point.0.checked_sub((width - w) / 2)?;
-    let y = point.1.checked_sub((height - h) / 2)?;
+    let w = ((TRAINER_COLUMNS * CELL.0 + 2 * RIM) * scale).min(width);
+    let h = ((TRAINER_LINES * CELL.1 + 2 * RIM) * scale).min(height);
+    ((20 * scale).min(width - w), (56 * scale).min(height - h), w, h)
+}
+
+fn debug_row(point: (u32, u32), frame: (u32, u32), rows: usize) -> Option<usize> {
+    let scale = (frame.1 / 540).max(1);
+    let (left, top, w, h) = trainer_box(frame);
+    let x = point.0.checked_sub(left)?;
+    let y = point.1.checked_sub(top)?;
     if x >= w || y >= h {
         return None;
     }
     let row = (y / scale).checked_sub(RIM)? / CELL.1;
     let action = row.checked_sub(3)? as usize;
-    (action < DEBUG_ACTIONS.len()).then_some(action)
+    (action < rows).then_some(action)
 }
 
 fn lit(lines: &[String], x: u32, y: u32) -> bool {
@@ -207,14 +261,15 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize, highlight: Option<u32>) -> Vec<u8> {
     let (width, height) = size(scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
+        let selected = highlight.is_some_and(|row| y >= RIM + row * CELL.1 && y < RIM + (row + 1) * CELL.1);
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, x, y))];
+            let colour = colours[usize::from(lit(lines, x, y) ^ selected)];
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -270,9 +325,9 @@ impl Buffers {
         Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
     }
 
-    fn write(&mut self, lines: &[String]) {
+    fn write(&mut self, lines: &[String], highlight: Option<u32>) {
         let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
+        let picture = painted(lines, self.scale, colours, self.pitch as usize, highlight);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -290,6 +345,10 @@ pub(super) struct Menu {
     at: usize,
     debug_open: bool,
     debug_at: usize,
+    trainer_page: TrainerPage,
+    trainer_at: usize,
+    trainer_unloaded: bool,
+    async_next: Option<bool>,
     note: String,
     changed: bool,
     /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
@@ -306,8 +365,11 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, debug_open: false, debug_at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false }
+        Self::with_values(ITEMS.iter().map(|i| get(i.var)).collect())
+    }
+
+    fn with_values(values: Vec<String>) -> Self {
+        Menu { started: values.clone(), values, at: 0, debug_open: false, debug_at: 0, trainer_page: TrainerPage::Home, trainer_at: 0, trainer_unloaded: false, async_next: None, note: String::new(), changed: true, painted: None, buffers: None, failed: false }
     }
 
     fn open() -> bool {
@@ -345,28 +407,93 @@ impl Menu {
         out
     }
 
+    fn trainer_rows(&self) -> usize {
+        match self.trainer_page {
+            TrainerPage::Home => TRAINER_PAGES.len(),
+            TrainerPage::Category(DEBUG_PAGE) => DEBUG_ACTIONS.len(),
+            TrainerPage::Category(_) => 1,
+            TrainerPage::Unload => 2,
+        }
+    }
+
+    fn trainer_selection(&self) -> usize {
+        if matches!(self.trainer_page, TrainerPage::Home) { self.trainer_at } else { self.debug_at }
+    }
+
+    fn select_trainer_row(&mut self, row: usize) {
+        if matches!(self.trainer_page, TrainerPage::Home) {
+            self.trainer_at = row;
+        } else {
+            self.debug_at = row;
+        }
+        self.note.clear();
+        self.changed = true;
+    }
+
     fn debug_lines(&self) -> Vec<String> {
+        let (title, actions, help): (&str, &[&str], &str) = match self.trainer_page {
+            TrainerPage::Home => ("MAIN MENU", &TRAINER_PAGES, "ENTER SELECTS  INSERT CLOSES"),
+            TrainerPage::Category(DEBUG_PAGE) => ("DEBUG", &DEBUG_ACTIONS, DEBUG_HELP[self.debug_at]),
+            TrainerPage::Category(page) => (TRAINER_PAGES[page], &["BACK"], "GAMEPLAY SCRIPT BRIDGE REQUIRED"),
+            TrainerPage::Unload => ("UNLOAD TRAINER", &["CANCEL", "UNLOAD UNTIL NEXT LAUNCH"], "UNLOAD DISABLES INSERT FOR THIS SESSION"),
+        };
         let mut lines = vec![
-            "VICTORY DEBUG                     INSERT OR ESC CLOSES".to_owned(),
-            "UP/DOWN AND ENTER OR CLICK".to_owned(),
+            "VICTORY / TRAINER".to_owned(),
+            title.to_owned(),
             String::new(),
         ];
-        for (row, action) in DEBUG_ACTIONS.iter().enumerate() {
-            let cursor = if row == self.debug_at { '>' } else { ' ' };
-            let on = match row {
-                0 => Some(fps_line_on().load(Ordering::Relaxed)),
-                1 => Some(super::panel::shown().load(Ordering::Relaxed)),
-                _ => None,
+        for (row, action) in actions.iter().enumerate() {
+            let state = match (self.trainer_page, row) {
+                (TrainerPage::Category(DEBUG_PAGE), 0) => on_label(fps_line_on().load(Ordering::Relaxed)),
+                (TrainerPage::Category(DEBUG_PAGE), 1) => on_label(super::panel::shown().load(Ordering::Relaxed)),
+                (TrainerPage::Category(DEBUG_PAGE), 4) => on_label(self.async_next.unwrap_or_else(super::two_queues::real)),
+                (TrainerPage::Home, _) => ">",
+                _ => "",
             };
-            let state = on.map_or("", |on| if on { "  ON" } else { "  OFF" });
-            lines.push(format!("{cursor} {action}{state}"));
+            lines.push(format!("  {action:<35} {state}"));
         }
+        lines.resize((TRAINER_LINES - 2) as usize, String::new());
+        let footer = if self.note.is_empty() { help } else { &self.note };
+        lines.push(footer.chars().take(TRAINER_COLUMNS as usize).collect());
         lines.push(String::new());
-        lines.push(self.note.clone());
         lines
     }
 
+    fn trainer_back(&mut self) {
+        if matches!(self.trainer_page, TrainerPage::Home) {
+            self.debug_open = false;
+            crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+        }
+        self.trainer_page = TrainerPage::Home;
+        self.note.clear();
+        self.changed = true;
+    }
+
+    fn activate_trainer(&mut self, host: &Host) {
+        match self.trainer_page {
+            TrainerPage::Home => {
+                self.trainer_page = if self.trainer_at == TRAINER_PAGES.len() - 1 {
+                    TrainerPage::Unload
+                } else {
+                    TrainerPage::Category(self.trainer_at)
+                };
+                self.debug_at = 0;
+                self.changed = true;
+            }
+            TrainerPage::Category(DEBUG_PAGE) => self.activate_debug(host),
+            TrainerPage::Category(_) => self.trainer_back(),
+            TrainerPage::Unload => {
+                if self.debug_at == 1 {
+                    self.trainer_unloaded = true;
+                    self.trainer_page = TrainerPage::Home;
+                }
+                self.trainer_back();
+            }
+        }
+    }
+
     fn activate_debug(&mut self, host: &Host) {
+        self.note.clear();
         match self.debug_at {
             0 => { fps_line_on().fetch_xor(true, Ordering::Relaxed); }
             1 => { super::panel::shown().fetch_xor(true, Ordering::Relaxed); }
@@ -391,10 +518,23 @@ impl Menu {
                     None => "START WITH VICTORY PLAY TO SCHEDULE A REBUILD",
                 }.to_owned();
             }
-            _ => {
-                self.debug_open = false;
-                crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+            4 => {
+                let next = !self.async_next.unwrap_or_else(super::two_queues::real);
+                self.note = match std::env::var_os("VICTORY_MENU_FILE") {
+                    Some(path) => match write_preferences(&path, [("VICTORY_ASYNC_QUEUE", if next { "1" } else { "0" })]) {
+                        Ok(()) => {
+                            self.async_next = Some(next);
+                            "SAVED FOR NEXT NORMAL LAUNCH"
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "could not save the async compute preference");
+                            "COULD NOT SAVE ASYNC COMPUTE"
+                        }
+                    },
+                    None => "START WITH VICTORY PLAY TO SAVE THIS SETTING",
+                }.to_owned();
             }
+            _ => self.trainer_back(),
         }
         self.changed = true;
     }
@@ -440,24 +580,10 @@ impl Menu {
             self.note = "NO SETTINGS FILE: START WITH VICTORY PLAY".to_owned();
             return false;
         };
-        let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
-            .filter(|(k, _)| k.starts_with("VICTORY_"))
-            .collect();
-        for (i, item) in ITEMS.iter().enumerate() {
-            if self.values[i] == self.started[i] {
-                continue;
-            }
-            kept.retain(|(k, _)| k != item.var);
-            kept.push((item.var.to_owned(), self.values[i].clone()));
-        }
-        let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
-        for (k, v) in &kept {
-            text.push_str(&format!("{k}={v}\r\n"));
-        }
-        match std::fs::write(&path, text) {
+        let updates = ITEMS.iter().enumerate()
+            .filter(|(i, _)| self.values[*i] != self.started[*i])
+            .map(|(i, item)| (item.var, self.values[i].as_str()));
+        match write_preferences(&path, updates) {
             Ok(()) => {
                 tracing::info!(path = %std::path::Path::new(&path).display(), "settings menu: saved");
                 self.started = self.values.clone();
@@ -536,9 +662,9 @@ impl Menu {
                         {
                             let x = (i64::from(point.x) * i64::from(frame_size.0) / i64::from(client.right)) as u32;
                             let y = (i64::from(point.y) * i64::from(frame_size.1) / i64::from(client.bottom)) as u32;
-                            if let Some(row) = debug_row((x, y), frame_size) {
-                                self.debug_at = row;
-                                self.activate_debug(host);
+                            if let Some(row) = debug_row((x, y), frame_size, self.trainer_rows()) {
+                                self.select_trainer_row(row);
+                                self.activate_trainer(host);
                             }
                         }
                     }
@@ -546,6 +672,9 @@ impl Menu {
                 }
             };
             let open = Self::open();
+            if vk == VK_INSERT && self.trainer_unloaded {
+                continue;
+            }
             if matches!(vk, VK_F1 | VK_INSERT) || (open && vk == VK_ESCAPE) {
                 let debug = vk == VK_INSERT;
                 let shown = vk != VK_ESCAPE && (!open || self.debug_open != debug);
@@ -559,10 +688,12 @@ impl Menu {
                 continue;
             }
             if self.debug_open {
+                let rows = self.trainer_rows();
                 match vk {
-                    VK_UP => self.debug_at = (self.debug_at + DEBUG_ACTIONS.len() - 1) % DEBUG_ACTIONS.len(),
-                    VK_DOWN => self.debug_at = (self.debug_at + 1) % DEBUG_ACTIONS.len(),
-                    VK_RETURN => self.activate_debug(host),
+                    VK_UP => self.select_trainer_row((self.trainer_selection() + rows - 1) % rows),
+                    VK_DOWN => self.select_trainer_row((self.trainer_selection() + 1) % rows),
+                    VK_RETURN => self.activate_trainer(host),
+                    VK_BACK => self.trainer_back(),
                     _ => {}
                 }
                 self.changed = true;
@@ -618,18 +749,22 @@ impl Menu {
             self.changed = true;
         }
         let lines = if self.changed { Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()])) } else { None };
+        let highlight = self.debug_open.then(|| 3 + self.trainer_selection() as u32);
         let Some(buffers) = &mut self.buffers else { return };
         if let Some(lines) = lines {
             self.changed = false;
-            buffers.write(&lines);
+            buffers.write(&lines, highlight);
         }
         // The whole box in the middle, or of it the first line's part in the corner.
-        let (w, h) = match &line {
-            Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
-            None => size(scale),
+        let (x, y, w, h) = match &line {
+            Some(l) => (0, 0, ((l.len() as u32 * CELL.0 + 2 * RIM) * scale).min(width), ((CELL.1 + 2 * RIM) * scale).min(height)),
+            None if self.debug_open => trainer_box((width, height)),
+            None => {
+                let (w, h) = size(scale);
+                let (w, h) = (w.min(width), h.min(height));
+                ((width - w) / 2, (height - h) / 2, w, h)
+            }
         };
-        let (w, h) = (w.min(width), h.min(height));
-        let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
@@ -667,8 +802,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, debug_open: false, debug_at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
-        menu.started = menu.values.clone();
+        let mut menu = Menu::with_values(ITEMS.iter().map(|_| String::new()).collect());
         let check = |lines: Vec<String>| {
             for line in lines {
                 assert!(line.len() <= COLUMNS as usize, "{line}");
@@ -682,33 +816,35 @@ mod tests {
             check(menu.lines());
         }
         menu.debug_open = true;
+        check(menu.lines());
+        menu.trainer_page = TrainerPage::Category(DEBUG_PAGE);
         for row in 0..DEBUG_ACTIONS.len() {
             menu.debug_at = row;
             check(menu.lines());
         }
+        menu.trainer_page = TrainerPage::Unload;
+        check(menu.lines());
     }
 
     #[test]
     fn only_debug_action_rows_receive_clicks() {
         for (width, height) in [(640, 480), (1920, 1080), (2560, 1440)] {
             let scale = (height / 540).max(1);
-            let (w, h) = size(scale);
-            let top = (height - h) / 2;
-            let left = (width - w) / 2;
+            let (left, top, w, _) = trainer_box((width, height));
             let y = |row| top + (RIM + row * CELL.1) * scale;
-            assert_eq!(debug_row((left - 1, y(3)), (width, height)), None);
-            assert_eq!(debug_row((left, y(2)), (width, height)), None);
-            for row in 0..DEBUG_ACTIONS.len() {
-                assert_eq!(debug_row((width / 2, y(3 + row as u32)), (width, height)), Some(row));
+            let rows = TRAINER_PAGES.len();
+            assert_eq!(debug_row((left - 1, y(3)), (width, height), rows), None);
+            assert_eq!(debug_row((left, y(2)), (width, height), rows), None);
+            for row in 0..rows {
+                assert_eq!(debug_row((left + w / 2, y(3 + row as u32)), (width, height), rows), Some(row));
             }
-            assert_eq!(debug_row((left, y(3 + DEBUG_ACTIONS.len() as u32)), (width, height)), None);
+            assert_eq!(debug_row((left, y(3 + rows as u32)), (width, height), rows), None);
         }
     }
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, debug_open: false, debug_at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
-        menu.started = menu.values.clone();
+        let mut menu = Menu::with_values(ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect());
         let n = ITEMS[0].values.len();
         for _ in 0..n {
             menu.change(0, 1);
