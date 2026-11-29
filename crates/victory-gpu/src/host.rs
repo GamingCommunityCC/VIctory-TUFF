@@ -2978,6 +2978,14 @@ fn late_writes() -> bool {
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 
+/// Whether a compute list reads a colour texture left in both read states as
+/// it is (`VICTORY_ASYNC_READS_AS_IS=0`: moved to the non-pixel read on the
+/// direct queue first, as before; `HostList::preludes`).
+fn relaxed_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_READS_AS_IS").is_none_or(|v| v != "0"))
+}
+
 /// What the order between the two queues needs to know of a submission
 /// ([`two_queues::real`]): the plan's look at it ([`two_queues::probe`]),
 /// whether it has steps on the card and copies in the card's memory, its
@@ -7679,6 +7687,24 @@ impl HostList {
             copying.insert(key, COPY_DEST);
         }
         for (key, (first, last, copy)) in states.iter() {
+            // A compute list that only reads a colour texture the direct
+            // queue left readable by every stage (both read states) reads it
+            // as it is: the move to the non-pixel read alone would be a part
+            // on the direct queue ahead of it, behind all that queue was
+            // given. The texture stays in both read states.
+            const READ: u32 = 0x40;
+            const BOTH_READS: u32 = 0x40 | 0x80;
+            const DEPTH: u32 = 0x2;
+            if self.compute
+                && relaxed_reads()
+                && (*first, *last) == (READ, READ)
+                && !copying.contains_key(key)
+                && copy.flags() & DEPTH == 0
+                && copy.state.load(Ordering::Relaxed) == BOTH_READS
+            {
+                two_queues::count(two_queues::R_AS_IT_IS);
+                continue;
+            }
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             if real != *first {

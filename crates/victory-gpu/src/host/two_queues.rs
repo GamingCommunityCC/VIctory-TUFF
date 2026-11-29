@@ -563,8 +563,11 @@ pub(crate) const R_SYNC_UPLOADS: usize = 7;
 /// of the direct queue, of the compute queue.
 pub(crate) const R_DIRECT_READS: usize = 8;
 pub(crate) const R_COMPUTE_READS: usize = 9;
+/// Textures compute lists read as they are, in both read states, with no
+/// part on the direct queue for them (`HostList::preludes`).
+pub(crate) const R_AS_IT_IS: usize = 10;
 /// The first of the [`Why`] places.
-const R_WHY: usize = 10;
+const R_WHY: usize = 11;
 
 /// Counts `what` (an `R_` place) for the frame line.
 pub(crate) fn count(what: usize) {
@@ -720,7 +723,7 @@ fn real_line(frames: f64) {
     let s: Vec<f64> = REAL.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let w = |why: Why| s[R_WHY + why as usize];
     tracing::info!(
-        "two host queues per frame (VICTORY_ASYNC_QUEUE=1): {:.1} submissions on the compute queue ({:.1} with a part on the          direct queue first, {:.1} begun without waiting for all the direct queue was given, {:.1} with direct lists of the title's          too); {:.1} on the direct queue, {:.1} of them waited for the compute queue: for copies in the card's memory {:.1}, steps          on the card {:.1}, textures {:.1}, memory values a compute flight writes {:.1}, tile mappings {:.1}, ours {:.1}; uploads of          ours behind all the other queue was given: in a direct submission {:.1}, sent to copies in the card's memory {:.1}; waits          for the other queue's last uploads: of the direct queue {:.1}, of the compute queue {:.1}; since the start, drawing states          compute lists asked for and were not given {}, depth twins they did not bring up to date {}",
+        "two host queues per frame (VICTORY_ASYNC_QUEUE=1): {:.1} submissions on the compute queue ({:.1} with a part on the          direct queue first, {:.1} begun without waiting for all the direct queue was given, {:.1} with direct lists of the title's          too); {:.1} on the direct queue, {:.1} of them waited for the compute queue: for copies in the card's memory {:.1}, steps          on the card {:.1}, textures {:.1}, memory values a compute flight writes {:.1}, tile mappings {:.1}, ours {:.1}; uploads of          ours behind all the other queue was given: in a direct submission {:.1}, sent to copies in the card's memory {:.1}; waits          for the other queue's last uploads: of the direct queue {:.1}, of the compute queue {:.1}; textures compute lists read as they are {:.1}; since the start, drawing states         compute lists asked for and were not given {}, depth twins they did not bring up to date {}",
         s[R_COMPUTE],
         s[R_AHEAD],
         s[R_FREE],
@@ -737,6 +740,7 @@ fn real_line(frames: f64) {
         s[R_SYNC_UPLOADS],
         s[R_DIRECT_READS],
         s[R_COMPUTE_READS],
+        s[R_AS_IT_IS],
         REFUSED[0].load(Relaxed),
         REFUSED[1].load(Relaxed),
     );
