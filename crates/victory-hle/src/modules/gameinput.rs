@@ -631,6 +631,11 @@ const IMAGE_SIZE: u32 = 0x0b06_d000;
 /// The title's clock (hours, minutes, seconds), by offset from the image start.
 const CLOCK: usize = 0x0ab5_cdd0;
 
+/// Whether the mapped title is the one these offsets belong to.
+fn fits_title(base: usize) -> bool {
+    peek::<u32>(base + 0x3c).and_then(|pe| peek::<u32>(base + pe as usize + 0x50)) == Some(IMAGE_SIZE)
+}
+
 /// Where the player's cash lives: an image offset, then offsets to add after
 /// each pointer read (found by SwaveDump; both stay right across restarts).
 const MONEY: [&[usize]; 2] = [&[0x07ed_55e8, 0x3f8], &[0x07bd_56e0, 0x110, 0xb8]];
@@ -733,6 +738,142 @@ fn nearest_person(base: usize) -> Option<usize> {
     best.map(|b| b.1)
 }
 
+/// The title's model lookup `(hash, *index, 0) -> model`, model request
+/// `(request, index)`, loaded check `(request) -> bool`, release `(request)`,
+/// spawn parameters set-up `(params)`, spawn `(callbacks, callbacks, params)`
+/// and the parameters' clean-up pair; offsets from the image start.
+const MODEL_LOOKUP: usize = 0x000b_f810;
+const MODEL_REQUEST: usize = 0x03b2_5440;
+const MODEL_LOADED: usize = 0x03b2_54c0;
+const MODEL_RELEASE: usize = 0x052d_56f0;
+const SPAWN_SETUP: usize = 0x0528_5ab0;
+const SPAWN: usize = 0x0079_20b0;
+const SPAWN_DONE_A: usize = 0x0528_58a0;
+const SPAWN_DONE_B: usize = 0x0522_4170;
+/// The title's do-nothing callback.
+const NOTHING: usize = 0x0000_4380;
+
+/// A "become" under way: the model asked for, its request, when it began,
+/// and whether the person was spawned yet.
+struct Becoming {
+    hash: u64,
+    request: Box<[u64; 8]>,
+    began: Instant,
+    spawned: bool,
+}
+
+static BECOMING: Mutex<Option<Becoming>> = Mutex::new(None);
+
+/// Moves a "become" on, one step a poll: model loaded, person spawned beside
+/// the player, then found and played as (10 seconds at most).
+fn become_step(base: usize) {
+    let mut slot = BECOMING.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(job) = slot.as_mut() else { return };
+    let at = |offset: usize| base + offset;
+    // SAFETY (all title calls below): the title's own functions, on its input
+    // thread, with the arguments its own vehicle cheat passes them.
+    let release: extern "C" fn(*mut u64) = unsafe { std::mem::transmute(at(MODEL_RELEASE)) };
+    if job.began.elapsed() > Duration::from_secs(10) {
+        tracing::warn!(hash = format_args!("{:#x}", job.hash), "mod menu: become gave up");
+        if job.request[7] != 0 {
+            release(job.request.as_mut_ptr());
+        }
+        *slot = None;
+        return;
+    }
+    let Some(player) = peek::<usize>(at(PLAYER)).filter(|&p| p > 0x10000) else { return };
+    if !job.spawned {
+        let lookup: extern "C" fn(u64, *mut u32, u64) -> usize = unsafe { std::mem::transmute(at(MODEL_LOOKUP)) };
+        let mut index = 0x3f_ffffu32;
+        if lookup(job.hash, &mut index, 0) == 0 || !index & 0x3f_ffff == 0 {
+            tracing::warn!("mod menu: model not known");
+            *slot = None;
+            return;
+        }
+        if job.request[7] == 0 {
+            let request: extern "C" fn(*mut u64, u32) = unsafe { std::mem::transmute(at(MODEL_REQUEST)) };
+            request(job.request.as_mut_ptr(), index);
+            job.request[7] = 1;
+        }
+        let loaded: extern "C" fn(*mut u64) -> u8 = unsafe { std::mem::transmute(at(MODEL_LOADED)) };
+        if loaded(job.request.as_mut_ptr()) == 0 {
+            return;
+        }
+        let (Some(pos), Some(ahead)) = (peek::<[f32; 4]>(player + 0x70), peek::<[f32; 4]>(player + 0x50)) else { return };
+        let mut params = vec![0u128; 0x80];
+        let p = params.as_mut_ptr().cast::<u8>();
+        let setup: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(at(SPAWN_SETUP)) };
+        setup(p);
+        // SAFETY: inside the 0x800-byte block; the layout the title's own
+        // person spawners fill (type 0xa, identity turn, position).
+        unsafe {
+            *p = 1;
+            *p.add(0x270) = 1;
+            *p.add(0x277) = 1;
+            *(p.add(0x630) as *mut u32) = index;
+            *(p.add(0x634) as *mut u64) = 0x5_0000_000a;
+            *(p.add(0x650) as *mut f32) = 1.0;
+            *(p.add(0x664) as *mut f32) = 1.0;
+            *(p.add(0x678) as *mut f32) = 1.0;
+            *(p.add(0x680) as *mut [f32; 4]) = [pos[0] + ahead[0] * 1.5, pos[1] + ahead[1] * 1.5, pos[2] + 0.2, 1.0];
+            *p.add(0x691) = 1;
+            *(p.add(0x693) as *mut u16) = 0x101;
+            *p.add(0x696) = 1;
+            *p.add(0x6c5) = 1;
+            *p.add(0x6e0) = 0x16;
+            *(p.add(0x730) as *mut u16) = 0x10;
+        }
+        let mut context = [0u64; 2];
+        let mut first = [context.as_mut_ptr() as usize, at(NOTHING), at(NOTHING), at(NOTHING)];
+        let mut second = [context.as_mut_ptr() as usize + 8, at(NOTHING), at(NOTHING), at(NOTHING)];
+        let spawn: extern "C" fn(*mut usize, *mut usize, *mut u8) -> u32 = unsafe { std::mem::transmute(at(SPAWN)) };
+        let id = spawn(first.as_mut_ptr(), second.as_mut_ptr(), p);
+        // SAFETY: inside the block; the clean-up the title runs after a spawn.
+        unsafe { *(p.add(0x350) as *mut u64) = 0x16 };
+        let done_a: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(at(SPAWN_DONE_A)) };
+        let done_b: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(at(SPAWN_DONE_B)) };
+        // SAFETY: inside the block.
+        done_a(unsafe { p.add(0x280) });
+        // SAFETY: inside the block.
+        done_b(unsafe { p.add(0x130) });
+        tracing::info!(id, hash = format_args!("{:#x}", job.hash), "mod menu: person spawned");
+        job.spawned = true;
+        return;
+    }
+    // Spawned: a person of that model within 10 m.
+    let Some(to) = person_of(base, job.hash, player) else { return };
+    release(job.request.as_mut_ptr());
+    *slot = None;
+    drop(slot);
+    let mut original = ORIGINAL.lock().unwrap_or_else(PoisonError::into_inner);
+    if original.is_none() {
+        *original = peek::<u32>(player + 0x9c).map(|h| (player, h));
+    }
+    drop(original);
+    let take: extern "C" fn(usize, u64) = unsafe { std::mem::transmute(at(TAKE_CONTROL)) };
+    take(to, 2);
+    tracing::info!("mod menu: playing as the spawned person");
+}
+
+/// A live record of model `hash` within 10 m of `player`, not the player.
+fn person_of(base: usize, hash: u64, player: usize) -> Option<usize> {
+    let pool = peek::<usize>(base + POOL).filter(|&p| p > 0x10000)?;
+    let head = peek::<[u64; 7]>(pool)?;
+    let (records, stride, count, flags, mask) =
+        (head[0] as usize, head[1] as u32 as usize, (head[1] >> 32) as usize, head[5] as usize, head[6] as u32);
+    let at = peek::<[f32; 3]>(player + 0x70)?;
+    (0..count.min(4096)).rev().find_map(|i| {
+        if !peek::<u32>(flags + 4 * i)? & mask != 0 {
+            return None;
+        }
+        let record = records + i * stride;
+        let model = peek::<usize>(record + 0x20).filter(|&m| m > 0x10000)?;
+        let p = peek::<[f32; 3]>(record + 0x70)?;
+        let d = (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2);
+        (record != player && peek::<u64>(model + 0x60)? == hash && d < 100.0).then_some(record)
+    })
+}
+
 /// The clock held by the menu's freeze, and when it was last put back.
 static HELD: Mutex<Option<([u32; 3], Instant)>> = Mutex::new(None);
 
@@ -744,6 +885,9 @@ fn run_cheats() {
     let mut jobs = victory_gpu::take_jobs();
     if !jobs.iter().any(|j| matches!(j, Job::KeepMoney(_) | Job::SetMoney(_))) {
         keep_money(base);
+    }
+    if fits_title(base) {
+        become_step(base);
     }
     {
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -757,11 +901,7 @@ fn run_cheats() {
     if jobs.is_empty() {
         return;
     }
-    // SAFETY: the mapped title image: its PE header, then its player global.
-    let fits = unsafe {
-        let pe = *((base + 0x3c) as *const u32) as usize;
-        *((base + pe + 0x50) as *const u32) == IMAGE_SIZE
-    };
+    let fits = fits_title(base);
     // SAFETY: as above.
     if !fits || unsafe { *((base + PLAYER) as *const usize) } == 0 {
         tracing::warn!(count = jobs.len(), "mod menu jobs dropped: not this title, or no player yet");
@@ -805,6 +945,12 @@ fn run_cheats() {
                 // SAFETY: the title's own hand-over of player control.
                 let take: extern "C" fn(usize, u64) = unsafe { std::mem::transmute(base + TAKE_CONTROL) };
                 take(to, 2);
+            }
+            Job::Become(hash) => {
+                let mut slot = BECOMING.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(Becoming { hash, request: Box::new([0; 8]), began: Instant::now(), spawned: false });
+                }
             }
             Job::Unpossess => {
                 let Some((me, handle)) = ORIGINAL.lock().unwrap_or_else(PoisonError::into_inner).take() else { continue };

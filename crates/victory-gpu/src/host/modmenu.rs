@@ -17,7 +17,8 @@
 //! - `time <h> [m]`: the clock set; `freeze on|off`: the clock held or not;
 //! - `weather <0-167>|natural`: one weather type kept, or the natural cycle;
 //! - `money keep on|off`, `money set <n>`: purchases paid back, cash set;
-//! - `possess`, `unpossess`: play as the nearest person, back to yourself.
+//! - `possess`, `unpossess`: play as the nearest person, back to yourself;
+//! - `become lucia|jason`: that protagonist spawned beside you and played as.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -77,7 +78,12 @@ pub enum Job {
     Possess,
     /// Control back to who the player was before the first [`Job::Possess`].
     Unpossess,
+    /// A person of this model spawned beside the player, then played as.
+    Become(u64),
 }
+
+/// Person models the menu can become, by name: the title's model hashes.
+pub const PEOPLE: [(&str, u64); 2] = [("lucia", 0x6b13_b6b4_3f95_9856), ("jason", 0xfbf1_dae4_1545_b75d)];
 
 /// Whether cash is kept (as asked; the input thread does the keeping).
 static MONEY_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -253,6 +259,13 @@ pub(crate) fn answer(line: &str) -> String {
             ask(&[Job::Possess]);
             "ok possess".to_owned()
         }
+        (Some("become"), Some(who), _) => match PEOPLE.iter().find(|p| p.0 == who) {
+            Some(&(name, hash)) => {
+                ask(&[Job::Become(hash)]);
+                format!("ok becoming {name}")
+            }
+            None => format!("err become {}", PEOPLE.map(|p| p.0).join("|")),
+        },
         (Some("unpossess"), ..) => {
             ask(&[Job::Unpossess]);
             "ok unpossess".to_owned()
