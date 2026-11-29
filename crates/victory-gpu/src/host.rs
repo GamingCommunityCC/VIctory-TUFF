@@ -2579,8 +2579,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
-    /// Bytes were sent up to copies in the card's memory ahead of it (on the
-    /// direct queue): an upload of the layer's (`engines`).
+    /// Card uploads ran ahead on the direct queue and still need a fence
+    /// covering them (`VICTORY_ASYNC_UPLOAD_FENCE=0`).
     synced: bool,
 }
 
@@ -3003,6 +3003,12 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 fn relaxed_reads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_READS_AS_IS").is_none_or(|v| v != "0"))
+}
+
+/// Signal card-memory uploads when their direct list completes.
+fn async_upload_fence() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_UPLOAD_FENCE").is_some_and(|v| v == "1"))
 }
 
 /// What the order between the two queues needs to know of a submission
@@ -4760,7 +4766,14 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool, compute: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        submitted: &mut u64,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+        compute: bool,
+    ) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -4806,6 +4819,7 @@ impl Host {
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
+        let fence_upload = self.compute.is_some() && async_upload_fence();
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
@@ -4910,6 +4924,14 @@ impl Host {
                         two_queues::count(two_queues::R_SYNC_UPLOADS);
                     }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if fence_upload {
+                        // The next compute consumer can wait on these bytes
+                        // without also waiting for the following title lists.
+                        *submitted += 1;
+                        self.queue.Signal(&self.fence, *submitted)?;
+                        engines::signaled(engines::DIRECT, *submitted);
+                        engines::uploaded(engines::DIRECT, *submitted);
+                    }
                     Ok(())
                 })()
             };
@@ -4919,7 +4941,7 @@ impl Host {
             used.push((false, sync));
         }
         drop(order);
-        let synced = used.iter().any(|(check, _)| !check);
+        let synced = !fence_upload && !dirty.is_empty();
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
@@ -6473,7 +6495,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let card = self.card_before(&declared, &picked, flown, compute_route);
+        let card = self.card_before(&mut submitted, &declared, &picked, flown, compute_route);
         // (With the queue itself the plan is made as the submission goes.)
         let probe = match probe {
             Some(probe) if !two_queues::real() => {

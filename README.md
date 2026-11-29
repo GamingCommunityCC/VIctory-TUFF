@@ -170,6 +170,7 @@ other switches) is as in
 | Switch | What |
 |---|---|
 | `VICTORY_ASYNC_QUEUE=1` | the title's compute queues on a compute queue of the card's, beside the direct queue (`=plan`: only plan it and log the plan) |
+| `VICTORY_ASYNC_UPLOAD_FENCE=1` | with async compute, signal card-buffer uploads before the following title lists so compute can wait for the uploads separately (experimental) |
 | `VICTORY_ASYNC_AB=<s>` | with the above: switch it on and off every so many seconds and log both sides |
 | `VICTORY_PIPELINE_WAIT_MS=<ms>` | the most a frame waits for pipelines being compiled (500 by default upstream; 25 recommended) |
 | `VICTORY_SLOW_FRAMES=0` | no slow-frame report |
