@@ -3161,6 +3161,11 @@ impl Shadow {
         *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_shadow(buffer: ID3D12Resource, start: u64, len: u64) -> Arc<Shadow> {
+        Arc::new(Shadow::new(buffer, std::ptr::null_mut(), 0, start, len))
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
