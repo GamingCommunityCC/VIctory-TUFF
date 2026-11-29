@@ -43,7 +43,16 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// The largest visible window of a `victory*.exe` process.
+/// Excludes the launcher console, which may appear before the game window
+/// and remain visible for the whole session.
+fn is_game_window(hwnd: HWND) -> bool {
+    let mut class = [0u16; 64];
+    // SAFETY: plain window query and room for the class name.
+    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    len > 0 && !class[..len as usize].iter().copied().eq("ConsoleWindowClass".encode_utf16())
+}
+
+/// The largest visible non-console window of a `victory*.exe` process.
 fn find_game() -> HWND {
     struct Found {
         hwnd: HWND,
@@ -53,7 +62,7 @@ fn find_game() -> HWND {
         // SAFETY: `data` is the `Found` passed below; plain window queries.
         unsafe {
             let found = &mut *(data as *mut Found);
-            if IsWindowVisible(hwnd) == 0 {
+            if IsWindowVisible(hwnd) == 0 || !is_game_window(hwnd) {
                 return 1;
             }
             let mut pid = 0u32;
