@@ -160,9 +160,93 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
+/// `VICTORY_SHOTS=<folder>`, in any build: the picture of one presented
+/// frame every `VICTORY_SHOTS_EVERY` seconds (10 by default) is saved
+/// there as `shot-<date>-<time>.png`, at half size. Only the game's own
+/// frame is read (the swap chain's), never the desktop. A saved frame waits
+/// for the card once (its copy is run and waited for), a stall of a few
+/// milliseconds each time.
+pub(crate) fn shots() -> Option<&'static PathBuf> {
+    static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            let folder = std::env::var_os("VICTORY_SHOTS").map(PathBuf::from)?;
+            std::fs::create_dir_all(&folder).ok()?;
+            Some(folder)
+        })
+        .as_ref()
+}
+
+/// Whether this frame is the next shot of [`shots`].
+pub(crate) fn shot_due() -> bool {
+    if shots().is_none() {
+        return false;
+    }
+    static EVERY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        let s = std::env::var("VICTORY_SHOTS_EVERY").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
+        std::time::Duration::from_secs_f64(s.clamp(1.0, 3600.0))
+    });
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if last.is_some_and(|t| now.duration_since(t) < every) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// Saves the read-back frame `buffer` as the next shot of [`shots`].
+pub(crate) fn save_shot(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+    let Some(folder) = shots() else { return };
+    let f = footprint.Footprint;
+    let bgra = match f.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+        _ => return,
+    };
+    // The time (UTC, as the logs have it), for names that sort and say when.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // (days since 1970 to a civil date: Howard Hinnant's algorithm)
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let name = format!(
+        "shot-{year:04}{month:02}{day:02}-{:02}{:02}{:02}utc",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    );
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy was run and waited for; the mapping spans the rows.
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), f.RowPitch as usize * f.Height as usize);
+        save_in(folder, &name, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        buffer.Unmap(0, None);
+    }
+}
+
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
+    save_in(folder, name, width, height, pitch, bgra, rows);
+}
+
+/// [`save_as`] into `folder`.
+fn save_in(folder: &std::path::Path, name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
     // Filter byte 0 per row, then RGB of every other pixel of every other row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
@@ -178,12 +262,17 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
-    let png = encode(w, h, &raw);
+    // Compressed and written on a thread of its own: on the presenting thread
+    // the PNG's deflate was a tenth of its work in a run that saved a frame a
+    // second, and a stall of the frame for each one saved (2026-11-28).
     let path = folder.join(format!("{name}.png"));
-    match std::fs::write(&path, png) {
-        Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
-        Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
-    }
+    let _ = std::thread::Builder::new().name("victory-shot".into()).spawn(move || {
+        let png = encode(w, h, &raw);
+        match std::fs::write(&path, png) {
+            Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
+        }
+    });
 }
 
 /// A PNG of `width * height` pixels of 8-bit RGB.
@@ -362,6 +451,7 @@ fn dump_on() -> bool {
 }
 
 /// Notes a title texture the frame being built renders to or writes.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn note_target(resource: crate::object::This) {
     if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
         return;

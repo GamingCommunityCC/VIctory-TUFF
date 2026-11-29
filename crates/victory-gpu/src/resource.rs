@@ -265,9 +265,22 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
+/// (From VIctoryUnified, after the "willy" cool_fox build / Neptune-VE) The
+/// stand-in for R9G9B9E5 targets: `VICTORY_E5_TARGETS=r11g11b10` takes
+/// R11G11B10_FLOAT (26), 32 bits a texel as on the console, unsigned and
+/// without alpha as R9G9B9E5 is (6/6/5 bits of mantissa against 9; measured
+/// 60.2 -> 51.2 ms a frame there, no banding). Otherwise R16G16B16A16_FLOAT (10).
+pub(crate) fn e5_stand_in() -> u32 {
+    static STAND_IN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *STAND_IN.get_or_init(|| match std::env::var("VICTORY_E5_TARGETS").ok().as_deref() {
+        Some(v) if v.eq_ignore_ascii_case("r11g11b10") => 26,
+        _ => 10,
+    })
+}
+
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
-    let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
+    let stand_ins: [(u32, u32); 3] = [(86, 28), (115, 28), (67, e5_stand_in())];
+    let Some(i) = stand_ins.iter().position(|&(f, _)| f == format) else {
         return format;
     };
     #[cfg(windows)]
@@ -275,7 +288,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
         use windows::Win32::Graphics::Direct3D12::*;
         static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
         let refused = REFUSED.get_or_init(|| {
-            STAND_INS.map(|(f, to)| {
+            stand_ins.map(|(f, to)| {
                 let Some(host) = crate::host::host() else {
                     return false;
                 };
@@ -301,7 +314,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
             })
         });
         if refused[i] {
-            return STAND_INS[i].1;
+            return stand_ins[i].1;
         }
     }
     format
@@ -1824,11 +1837,32 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
+            let kept = crate::shadow::card_room_kept() + targets_room_kept();
+            let holes = crate::pool::texture_room();
+            used.saturating_sub(holes) + kept < room_line(budget) && within_card(budget, used + kept, holes)
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// Whether the card's memory in use by this process (`used`, with what is
+/// kept for card copies of title buffers and for targets) leaves room for a
+/// new texture under the budget the system gives: freely under [`line_for`]
+/// the budget; from there up to 256 MiB under the budget only while the
+/// texture blocks hold 256 MiB or more that no texture holds (`holes`: new
+/// textures take those first, and the card's use stays as it is).
+///
+/// The line [`room`] weighs counts those holes as free. With frame
+/// generation on it was put at 80 % of the budget so that the card is not
+/// filled past it; on a 12 GB card that left 1.1 to 1.7 GB of the blocks
+/// empty while up to 1,300 textures waited for room, 698 frames the
+/// longest (2026-11-27 session: no room at 205 of 332 looks, the card at
+/// 10,194 MB of 11,229 in the middle). This bound on the card's own use is
+/// what keeps it under the budget now, with the line higher.
+#[cfg(any(windows, test))]
+fn within_card(budget: u64, used: u64, holes: u64) -> bool {
+    const NEAR: u64 = 256 << 20;
+    used < line_for(budget) || (used < budget.saturating_sub(NEAR) && holes >= NEAR)
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -4822,6 +4856,24 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+    }
+
+    /// The card's own use bounds new textures: freely under the line for the
+    /// budget, then up to 256 MiB under the budget only while the blocks
+    /// have 256 MiB that no texture holds, never past that.
+    #[test]
+    fn the_cards_own_use_bounds_new_textures() {
+        const MIB: u64 = 1 << 20;
+        let budget = 11_229 * MIB;
+        // The 2026-11-27 session: 10,194 MB in use, 1,555 MB of holes.
+        assert!(within_card(budget, 10_194 * MIB, 1_555 * MIB));
+        assert!(within_card(budget, 10_194 * MIB, 0));
+        // Past the line for the budget (10,461 MB): only into the holes.
+        assert!(within_card(budget, 10_600 * MIB, 512 * MIB));
+        assert!(!within_card(budget, 10_600 * MIB, 100 * MIB));
+        // Within 256 MiB of the budget: never.
+        assert!(!within_card(budget, 11_000 * MIB, 2_000 * MIB));
+        assert!(!within_card(budget, 12_000 * MIB, 2_000 * MIB));
     }
 
     /// The room kept for render targets goes once the world's targets are

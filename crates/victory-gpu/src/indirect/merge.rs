@@ -225,6 +225,14 @@ impl Held {
 static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const JOINED: usize = 11;
 
+/// Clamp passes of ours recorded (each a dispatch between waits for every earlier shader
+/// write, and a switch of the card to compute and back): batches opened, windows clamped
+/// ahead, executions clamped alone.
+pub(crate) static PASSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// What ended open batches: dispatches (batch mode 1), draws whose shaders store to buffers,
+/// copies to buffers, the title's waits after dispatches (batch mode 2).
+pub(crate) static ENDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// An execution ran with `verdict`; `joined` if it was recorded with the
 /// run before it.
 pub(crate) fn count(verdict: Verdict, joined: bool) {
@@ -239,9 +247,14 @@ pub(crate) fn line(frames: f64) {
     let [joins, first, between, counted, alone, differs, clamped, rebound, constants, unsettled, apart, joined] =
         std::array::from_fn::<f64, 12, _>(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let all = joins + first + between + counted + alone + differs + clamped + rebound + constants + unsettled + apart;
+    let [batches, windows, single] = std::array::from_fn::<f64, 3, _>(|i| PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [by_dispatch, by_storing_draw, by_copy, by_wait] = std::array::from_fn::<f64, 4, _>(|i| ENDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if all == 0.0 {
         return;
     }
+    tracing::info!(
+        "clamp passes of ours per frame (each a dispatch between two waits): {batches:.0} batches opened,          {windows:.0} windows clamped ahead, {single:.0} executions clamped alone; {all:.0} executions; batches ended by          dispatches {by_dispatch:.0}, draws that store to buffers {by_storing_draw:.0}, copies {by_copy:.0}, the title's          waits after dispatches {by_wait:.0}"
+    );
     tracing::info!(
         "indirect executions per frame: {all:.0}, {joins:.0} could join the one before them in one execution \
          (VICTORY_INDIRECT_MERGE=1 joins them: now {}), {joined:.0} joined; of the others {first:.0} first on their \

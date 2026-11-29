@@ -521,6 +521,7 @@ pub(crate) extern "system" fn create(
         let mut kinds = lock(&KINDS);
         kinds.retain(|k| k.0 != queue_at as usize);
         kinds.push((queue_at as usize, kind));
+        tracing::info!(kind, priority = desc.priority, flags = desc.flags, queue = queue_at as usize, "the title made a command queue");
     }
     made
 }

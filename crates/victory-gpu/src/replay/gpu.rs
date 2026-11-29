@@ -283,7 +283,11 @@ pub(super) fn to_desc(d: &wire::Desc) -> D3D12_RESOURCE_DESC {
             Quality: d.samples[1],
         },
         Layout: D3D12_TEXTURE_LAYOUT(d.layout),
-        Flags: D3D12_RESOURCE_FLAGS(d.flags),
+        // Without ALLOW_CROSS_ADAPTER (0x10): the replay makes heaps without the sharing
+        // flags (`play::make_resources`' DROP), and a cross-adapter resource placed in one
+        // is refused (the buffers in heaps the host opened from existing memory: 2,335 of
+        // them in a capture, then a lost device).
+        Flags: D3D12_RESOURCE_FLAGS(d.flags & !0x10),
     }
 }
 

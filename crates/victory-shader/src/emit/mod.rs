@@ -486,8 +486,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
+        .native_part()
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
     let native = crate::native_programs(dxil.data)?
         .into_iter()
@@ -511,6 +510,17 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+/// Runs `f` as on a host whose widest wave has `lanes` lanes, on this
+/// thread only (tests outside this module that translate for both kinds of
+/// host).
+#[cfg(test)]
+pub(crate) fn with_test_host_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+    let was = lower::TEST_HOST_WAVE.replace(Some(lanes));
+    let r = f();
+    lower::TEST_HOST_WAVE.set(was);
+    r
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -519,6 +529,18 @@ pub fn emit(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    emit_with_paired(c, native, p, st, io, res, paired_compute_enabled())
+}
+
+fn emit_with_paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    allow_paired: bool,
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
@@ -533,6 +555,26 @@ pub fn emit(
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
+    // The exact paired form first (each host lane two console lanes): the
+    // forms below that translate by each host wave on its own are
+    // approximate for a program that uses a whole console wave's result,
+    // and their wrong values showed as banding and black tiles.
+    let needs_pair = stuck
+        || matches!(&original, Err(ShaderError::Unsupported { what, .. })
+            if *what == lower::MASK_ELSEWHERE || *what == "a lane permute across two host waves")
+        || named_in(c, paired_force());
+    if needs_pair
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && allow_paired
+    {
+        match emit_paired(c, native, p, st) {
+            Ok((shader, Some(32))) => return Ok(shader),
+            Err(e) if std::env::var_os("VICTORY_WAVE_WHY").is_some() => eprintln!("WAVE64-RETRY paired lanes: {e}"),
+            _ => {}
+        }
+    }
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
@@ -697,6 +739,22 @@ pub fn emit(
             }
             if !local_on || exact_only {
                 continue;
+            }
+            // Each host wave on its own needs no barrier, so the early-outs
+            // the forms below leave out (for the barriers of two host waves
+            // that meet) can stay: a host wave whose lanes have all left
+            // skips the body as the console's wave does, instead of walking
+            // all of it with every lane off. The culling programs leave most
+            // waves early (`CS_Tree_BatchCull`: 3,606 vector instructions,
+            // 4.5 ms a frame walked by waves with no lane left).
+            // `VICTORY_WAVE_LOCAL_EARLY=0`: the forms first, as before.
+            let early_first = std::env::var_os("VICTORY_WAVE_LOCAL_EARLY").is_none_or(|v| v != "0");
+            if early_first && idiom(p, st) == exact {
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                report(if exact { "local waves (idiom), early-outs kept" } else { "local waves (APPROXIMATE), early-outs kept" }, &local);
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
+                }
             }
             for (name, f) in &forms {
                 if let Some((p, st, io, res)) = f
@@ -3292,4 +3350,97 @@ mod barycentric_tests {
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
     }
+}
+
+/// Whether console wave64 compute programs that need 64 lanes take the paired
+/// form (`VICTORY_WAVE64_PAIRED=1`; off by default: on with the R11G11B10 light
+/// targets and the water light it showed light streaks and a broken head mesh,
+/// 2026-11-28 trial, cause not isolated). Part of the shader cache key.
+pub fn paired_compute_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("VICTORY_WAVE64_PAIRED").is_some_and(|v| v == "1") || !paired_only().is_empty() || !paired_force().is_empty()
+    })
+}
+
+/// `VICTORY_PAIRED_ONLY=<name>,<name>`: only programs whose container holds one
+/// of these names take the paired form (and they do without
+/// `VICTORY_WAVE64_PAIRED`). Part of the shader cache key.
+fn paired_only() -> &'static [String] {
+    names_of("VICTORY_PAIRED_ONLY")
+}
+
+/// `VICTORY_PAIRED_FORCE=<name>,<name>`: console wave64 compute programs
+/// whose container holds one of these names take the paired form even when
+/// another form translates (one that translates may still give each 32-lane
+/// half its own wave results). Part of the shader cache key.
+fn paired_force() -> &'static [String] {
+    names_of("VICTORY_PAIRED_FORCE")
+}
+
+/// Whether `c` holds one of `names`.
+fn named_in(c: &Container, names: &[String]) -> bool {
+    !names.is_empty() && c.parts.iter().any(|part| names.iter().any(|n| part.data.windows(n.len()).any(|w| w == n.as_bytes())))
+}
+
+/// The comma-separated names of the variable `var`, read once.
+fn names_of(var: &'static str) -> &'static [String] {
+    static ALL: std::sync::Mutex<Vec<(&'static str, &'static [String])>> = std::sync::Mutex::new(Vec::new());
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, names)) = all.iter().find(|(v, _)| *v == var) {
+        return names;
+    }
+    let names: Vec<String> = std::env::var(var)
+        .unwrap_or_default()
+        .split(',')
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let names: &'static [String] = Box::leak(names.into_boxed_slice());
+    all.push((var, names));
+    names
+}
+
+fn emit_paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    if paired_excluded(c) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "paired form excluded by name (VICTORY_PAIRED_EXCLUDE)" });
+    }
+    let only = paired_only();
+    if !only.is_empty() && !named_in(c, only) && !named_in(c, paired_force()) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "paired form not named (VICTORY_PAIRED_ONLY)" });
+    }
+    let wide = st.wave_any.iter().enumerate().filter_map(|(b, kind)| kind.map(|_| b)).collect();
+    let st = structure::structure_wide(p, &wide)?;
+    for (b, exit) in st.exits.iter().enumerate() {
+        if let structure::LaneExit::Branch { when, .. } = *exit
+            && !wide.contains(&b)
+            && st.bools.support(when).iter().any(|a| !matches!(a, structure::Atom::Uniform(_)))
+        {
+            return Err(ShaderError::Unsupported { offset: 0, what: "a branch without a whole-wave decision" });
+        }
+    }
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::with_paired(|| emit_program(c, native, p, &st, &io, &res))
+}
+
+/// `VICTORY_PAIRED_EXCLUDE=<name>,<name>`: programs whose container holds one
+/// of these names do not take the paired form. Part of the shader cache key.
+fn paired_excluded(c: &Container) -> bool {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        std::env::var("VICTORY_PAIRED_EXCLUDE")
+            .unwrap_or_default()
+            .split(',')
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .collect()
+    });
+    !names.is_empty()
+        && c.parts.iter().any(|part| names.iter().any(|n| part.data.windows(n.len()).any(|w| w == n.as_bytes())))
 }

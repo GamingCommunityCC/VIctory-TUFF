@@ -91,7 +91,7 @@ const KEPT: &[&str] = &[
     "VICTORY_LOG",
 ];
 
-const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
+const RESOLUTIONS: [&str; 4] = ["1440", "1080", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
 
 #[derive(clap::Args, Clone, Debug)]
@@ -187,6 +187,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     if !series_s {
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
+        "1080" => {
+            set("VICTORY_NATIVE_1440P", "1");
+            set("VICTORY_OUTPUT_1080P", "1");
+        }
             "1080to1440" => set("VICTORY_RENDER_1080P", "1"),
             _ => {}
         }
@@ -208,9 +212,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             set("VICTORY_FRAMEGEN", "1");
             set("VICTORY_FRAMEGEN_X", &x.to_string());
             // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
-            // otherwise fills with textures: on from the start it is left a fifth of the
-            // budget; ready but off, a little less is held back.
-            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
+            // otherwise fills with textures. On from the start, it has it before the
+            // world's textures come, and the card's own use bounds the textures now
+            // (`victory_gpu::resource::within_card`): 80 % here left 1.1 to 1.7 GB of
+            // the texture blocks empty while up to 1,300 textures waited (2026-11-27,
+            // RTX 4070 SUPER). Ready but off, a little more is held back for it.
+            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "90" } else { "86" });
         }
     }
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
@@ -462,7 +469,7 @@ mod tests {
         // the Series S profile has no picture size of its own
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("90"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));

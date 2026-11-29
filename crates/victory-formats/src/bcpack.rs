@@ -210,7 +210,7 @@ impl Tables {
             })
             .collect();
         let bc7 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|entry| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
                     ..Default::default()
@@ -222,11 +222,23 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
+                if entry == 0 {
+                    // The first entry has no repeated widths: all 32 index
+                    // slots follow (ScarlettPort #19). Checked against the
+                    // table itself: entries 1-254 repeat their widths there,
+                    // entry 0 holds its first index (2, widths 4 and 0); read as
+                    // widths, every index of entry 0 was one slot off (neon
+                    // skin, tattoos and decals).
+                    for v in ix.ix.as_flattened_mut() {
+                        *v = r.u16() as i16;
+                    }
+                } else {
+                    // Unused: the widths again in all entries but the first.
+                    r.u16();
+                    // Only 15 slots for set 1, which no entry uses (0 bits).
+                    for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        *v = r.u16() as i16;
+                    }
                 }
                 (ep, ix)
             })
@@ -744,10 +756,21 @@ fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
 }
 
+/// The channel rotation of a BC7 control code: only modes 4 and 5 have the
+/// field. In the other modes bits 3-4 were read as one and swapped alpha
+/// with a colour channel: neon blue and purple skin, tattoos and decals.
+/// After ScarlettPort #108 (upstream VIctory #3111, GPL-3.0).
+fn rotation(ctrl: u16) -> usize {
+    match ctrl & 7 {
+        4 | 5 => usize::from(ctrl >> 3 & 3),
+        _ => 0,
+    }
+}
+
 /// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
 /// with the rotated channel.
 fn bc7_precision(ctrl: u16) -> [u8; 4] {
-    let (mode, rot) = (ctrl & 7, usize::from(ctrl >> 3 & 3));
+    let (mode, rot) = (ctrl & 7, rotation(ctrl));
     let mut p = BC7_BITS[usize::from(mode)];
     if rot != 0 {
         p.swap(3, rot - 1);
@@ -852,7 +875,7 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
     let mode = ctrl & 7;
     let subsets = usize::from((ctrl & 0xff) >> 6);
     let part = usize::from(ctrl >> 8 & 63);
-    let rot = usize::from(ctrl >> 3 & 3);
+    let rot = rotation(ctrl);
     let mut w = Bits::default();
     w.put(1 << mode, u32::from(mode) + 1);
     match mode {
@@ -1603,6 +1626,26 @@ mod tests {
             let anchor = 0..1 << (ix.bits[0] - 1);
             let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
             assert!(ok, "entry {k}: {:?}", ix.ix);
+        }
+    }
+}
+
+#[cfg(test)]
+mod bc7_dictionary_layout_tests {
+    /// The table itself says where entry 0 differs: every BC7 dictionary
+    /// entry but the first repeats its two index widths as a u16 after
+    /// them; entry 0 has its first index there (ScarlettPort #19).
+    #[test]
+    fn only_the_first_bc7_entry_lacks_the_repeated_widths() {
+        let b = include_bytes!("bcpack-tables.bin");
+        let mut off = 128 * 9 * 2 + (256 + 64 + 256 + 64 + 64) + 512 * 2;
+        off += 255 * (6 + 16) + 255 * (8 + 32) + 255 * (2 + 16) + 255 * (4 + 32) + 255 * (1 + 24 + 1 + 32);
+        assert_eq!(off + 255 * 116, b.len());
+        for e in 0..255 {
+            let o = off + e * 116;
+            let widths = u16::from(b[o + 50]) | u16::from(b[o + 51]) << 8;
+            let next = u16::from_le_bytes([b[o + 52], b[o + 53]]);
+            assert_eq!(next == widths, e != 0, "entry {e}");
         }
     }
 }

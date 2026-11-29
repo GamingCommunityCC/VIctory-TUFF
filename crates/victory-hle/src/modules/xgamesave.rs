@@ -213,7 +213,9 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
+            // (left for a later look if it cannot go now: a save never fails on
+            // the remains of another)
+            tidy(&entry.path());
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -231,7 +233,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             continue;
         };
         for old in &committed[at + 1..] {
-            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+            tidy(&dir.join(format!("v{old}")));
         }
         return Ok(Some(Version {
             dir: version,
@@ -278,9 +280,11 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
-    let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+    let mut staged = dir.join(format!("v{number}.new"));
+    if staged.exists() && retried(|| std::fs::remove_dir_all(&staged)).is_err() {
+        // Remains that cannot go: the new version is made beside them.
+        staged = dir.join(format!("v{number}.{}.new", std::process::id()));
+        let _ = std::fs::remove_dir_all(&staged);
     }
     std::fs::create_dir_all(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
@@ -302,9 +306,47 @@ fn commit(
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     step();
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    retried(|| std::fs::rename(&staged, dir.join(format!("v{number}"))))?;
     step();
     Ok(())
+}
+
+/// Removes a version folder that is garbage (an older version, or the
+/// remains of an unfinished one). One that cannot be removed now (2026-11-28:
+/// empty old versions held by another handle for a whole run, and every
+/// save of the run failed on them, "autosave impossible") is left for a
+/// later look and said once per folder.
+fn tidy(path: &Path) {
+    if let Err(e) = std::fs::remove_dir_all(path) {
+        static SAID: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&path.to_path_buf()) {
+            said.push(path.to_path_buf());
+            tracing::warn!(dir = %path.display(), %e, "game save: an old version could not be removed now; left for later (the save goes on)");
+        }
+    }
+}
+
+/// `f` again while it fails with a sharing violation or access denied (os
+/// errors 32 and 5), up to 20 times 50 ms apart: a scanner (Defender) holds
+/// files just written for a moment, and the rename of the new version then
+/// failed: "autosave impossible" in the title (2026-11-28 17:07).
+fn retried<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match f() {
+            Err(e) if tries < 20 && matches!(e.raw_os_error(), Some(32 | 5)) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => {
+                if tries > 0 {
+                    tracing::info!(tries, ok = other.is_ok(), "game save: a file operation was retried (held by another process)");
+                }
+                return other;
+            }
+        }
+    }
 }
 
 /// The containers under a provider's root, by exact name; containers in
@@ -1136,6 +1178,27 @@ mod tests {
         assert_eq!(state(root), Some(new));
         assert!(!old_b.exists());
         assert_eq!(std::fs::read(links.path().join("0")).unwrap(), b"old b");
+    }
+
+    /// An old version that cannot be removed (a handle held on what is in
+    /// it) does not stop the saves after it: it is left, and each save
+    /// commits (2026-11-28: every autosave of a run failed on one).
+    #[cfg(windows)]
+    #[test]
+    fn an_old_version_held_open_does_not_stop_saving() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("1"))]), S_OK);
+        assert_eq!(update(root, "two", &[("a", Some("2"))]), S_OK);
+        // A stray old version with a file opened without sharing deletion.
+        let stray = container_dir(root, "Slot").join("v1");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("x"), b"held").unwrap();
+        let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(stray.join("x")).unwrap();
+        assert_eq!(update(root, "three", &[("a", Some("3"))]), S_OK);
+        assert_eq!(update(root, "four", &[("a", Some("4"))]), S_OK);
+        assert_eq!(state(root), Some(("four".into(), vec![("a".into(), "4".into())])));
     }
 
     #[test]

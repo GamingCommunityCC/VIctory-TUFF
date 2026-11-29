@@ -5009,6 +5009,39 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// Per 4 MiB of title addresses (64 GB, then round again), how often a
+/// buffer of [`BUFFERS`] that covers them was registered, let go or given
+/// its copy: what a thread remembers ([`FOUND`]) holds while those of its
+/// ask's addresses have not moved. With the one count of the whole map,
+/// the title's buffers made and released every frame elsewhere made every
+/// answer stale: the lookups went through the map's lock and nodes all the
+/// same, 9 % of the list threads' working time (2026-11-27 profile,
+/// `VICTORY_THIN=1`).
+const REGION_SHIFT: u32 = 22;
+const REGIONS: usize = 1 << 14;
+static REGION_CHANGED: [AtomicU64; REGIONS] = [const { AtomicU64::new(0) }; REGIONS];
+
+fn regions(start: u64, end: u64) -> impl Iterator<Item = usize> {
+    let first = start >> REGION_SHIFT;
+    let last = end.max(start + 1).saturating_sub(1) >> REGION_SHIFT;
+    // A range of more than every region once touches them all.
+    let n = (last - first + 1).min(REGIONS as u64);
+    (0..n).map(move |i| ((first + i) as usize) % REGIONS)
+}
+
+/// The buffers covering `[start, end)` changed (with [`BUFFERS`]' lock held).
+fn regions_changed(start: u64, end: u64) {
+    for r in regions(start, end) {
+        REGION_CHANGED[r].fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The counts of `[start, end)`'s regions, summed: the same sum, nothing
+/// covering it changed (they only grow).
+fn regions_stamp(start: u64, end: u64) -> u64 {
+    regions(start, end).map(|r| REGION_CHANGED[r].load(Ordering::SeqCst)).fold(0u64, u64::wrapping_add)
+}
+
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
 
@@ -5036,7 +5069,8 @@ fn found_at(address: u64, len: u64) -> usize {
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let end = address.saturating_add(len.max(1));
+    let changed = regions_stamp(address, end);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, at, shadow) = f.get(found_at(address, len))?;
@@ -5045,7 +5079,7 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    (regions_stamp(address, end) == changed).then_some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
@@ -5065,18 +5099,23 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let mut map = buffers();
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
         },
     );
+    regions_changed(start, start + len);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    if let Some(entry) = map.remove(&(start, resource)) {
+        regions_changed(start, entry.end);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5110,9 +5149,10 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        for (key, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
+                regions_changed(key.0, entry.end);
             }
         }
     }
@@ -5184,7 +5224,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, regions_stamp(address, end), shadow);
                 }
                 return Some(shadow.clone());
             }
@@ -5208,6 +5248,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
+        regions_changed(key.0, entry.end);
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.

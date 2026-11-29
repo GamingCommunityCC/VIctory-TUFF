@@ -838,8 +838,15 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
 /// Frames after a whole upload of a texture picked by index at which its
-/// memory is looked at again, each counted from the look before.
-const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+/// memory is looked at again, each counted from the look before. Denser in
+/// the first 200 frames: the title bakes characters' faces and skins and
+/// writes them compressed into textures whose views it wrote before (no
+/// descriptor write, nothing from the runtime to tell of it). At 4, 16,
+/// 56, 176 and 576 frames those were found changed a median 13 frames and
+/// up to 686 late, shown meanwhile with what the memory held before:
+/// rainbow faces (2026-11-27 21:22; 107 of 200 such finds were 172 KiB
+/// skin textures). Looks cost 53 ms in 5 seconds there.
+const RECHECK_FRAMES: [u64; 8] = [2, 4, 6, 12, 24, 48, 96, 400];
 
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
@@ -2576,8 +2583,7 @@ impl State {
     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
         if p.stages.iter().any(|s| {
-            let h = s.shader.hash.as_str();
-            BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
+            s.shader.bakes || BAKE_PIXEL_SHADERS.iter().chain(&BAKE_GEOMETRY_SHADERS).any(|h| s.shader.is(h))
         }) {
             return true;
         }
@@ -3074,6 +3080,7 @@ impl State {
         let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
+            crate::texture::zero_levels::check();
         }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
@@ -4369,7 +4376,7 @@ impl State {
         }
         if compute {
             for (i, c) in CULL.iter().enumerate() {
-                if p.stages.iter().any(|s| s.shader.hash.as_str() == c.0) {
+                if p.stages.iter().any(|s| s.shader.is(c.0)) {
                     census.2[i] += 1;
                 }
             }
@@ -4844,12 +4851,13 @@ impl State {
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+            != if std::env::var("VICTORY_OUTPUT_1080P").as_deref() == Ok("1") { (0.0, 0.0, 1920.0, 1080.0) } else { (0.0, 0.0, 2560.0, 1440.0) } {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
-            || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
+        if !pipeline.stages.iter().any(|stage| stage.shader.is("0602c2384acbb3b2"))
+            || !pipeline.stages.iter().any(|stage| stage.shader.is("a78d088fa55aa495"))
         {
             return None;
         }
@@ -4988,28 +4996,35 @@ impl State {
     fn buffers_written(&mut self) {
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
-            batch => *batch = None,
+            batch => {
+                if batch.take().is_some() {
+                    crate::indirect::merge::ENDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
     }
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) && self.batch.take().is_some() {
+            crate::indirect::merge::ENDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.window = None;
-        self.batch = None;
+        if self.batch.take().is_some() {
+            crate::indirect::merge::ENDS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
+            crate::indirect::merge::ENDS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -5046,6 +5061,7 @@ impl State {
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        crate::indirect::merge::PASSES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -5214,6 +5230,8 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
+                crate::indirect::merge::PASSES[if windowed && records > 1 { 1 } else { 2 }]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {

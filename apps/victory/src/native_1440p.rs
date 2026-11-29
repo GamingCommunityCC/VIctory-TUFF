@@ -17,8 +17,12 @@ use victory_hle::streamline::Mode;
 use victory_loader::PreparedImage;
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-pub(super) const WIDTH: u32 = 2560;
-pub(super) const HEIGHT: u32 = 1440;
+/// The output size: 2560x1440, or 1920x1080 with `VICTORY_OUTPUT_1080P=1`
+/// (the same patch with a smaller SDR mode and scanout: DLSS Quality then
+/// draws the scene at 1280x720 and upscales it to 1080p).
+pub(super) fn size() -> (u32, u32) {
+    if std::env::var("VICTORY_OUTPUT_1080P").as_deref() == Ok("1") { (1920, 1080) } else { (2560, 1440) }
+}
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: [u8; 16] = [0, 15, 0, 0, 112, 8, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
 const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
@@ -28,6 +32,8 @@ const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 /// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
 /// or at 1920x1080 with `render_1080p`. Returns the scene's size.
 pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
+    #[allow(non_snake_case)]
+    let (WIDTH, HEIGHT) = size();
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "1440p output is only known for the retail build {RETAIL_BUILD}"
@@ -59,7 +65,7 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (WIDTH, HEIGHT) };
+    let (render_width, render_height) = if render_1080p && WIDTH > 1920 { (1920, 1080) } else { (WIDTH, HEIGHT) };
     *scale = (render_width as f32 / WIDTH as f32).to_le_bytes();
 
     // Settings lays out its preview panels with a viewport setter of its
@@ -151,6 +157,8 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    const WIDTH: u32 = 2560;
+    const HEIGHT: u32 = 1440;
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
     /// (not part of the repository): the four fields hold what a 1440p

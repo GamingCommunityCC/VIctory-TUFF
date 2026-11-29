@@ -4811,7 +4811,14 @@ fn make_twinned(
                 // and has memory, if the title's view starts before it (a
                 // level without memory reads zeros: a black texture). The
                 // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
+                // And a texture whose most detailed levels are still empty
+                // (streamed in later) from its first level with data
+                // (`crate::texture::zero_clamp`).
+                let first = match (crate::resource::first_shown(resource), crate::texture::first_with_data(resource)) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if let Some(first) = first
                     && first > 0
                 {
                     // SAFETY: a live resource.

@@ -320,10 +320,12 @@ fn pools() -> bool {
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
+        // (A compute list for a list of the title's compute queues,
+        // `compute_list`; idle lists of the kind wanted, the newest.)
+        let taken = idle.0.iter().rposition(|i| i.0.compute == compute).map(|at| idle.0.remove(at));
         if let Some(Idle(_, bytes)) = &taken {
             idle.1 -= bytes;
         }
@@ -331,8 +333,25 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_of(compute).ok()),
     }
+}
+
+/// Whether a list of the title's of type `kind` records into a compute host
+/// list (`crate::host::two_queues::real`, with the host's compute queue):
+/// its compute lists.
+#[cfg(windows)]
+pub(crate) fn compute_list(kind: u32) -> bool {
+    const COMPUTE: u32 = 2;
+    kind == COMPUTE && crate::host::host().is_some_and(|h| h.compute.is_some()) && crate::host::two_queues::active()
+}
+
+/// [`fresh_list`] for the title's list `this` (of its kind).
+#[cfg(windows)]
+fn fresh_list_for(this: This) -> Option<crate::host::HostList> {
+    // SAFETY: one of our lists.
+    let kind = unsafe { (*this.cast::<List>()).kind };
+    fresh_list(compute_list(kind))
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -395,7 +414,8 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    // (The part after it of the same kind.)
+    let Some(fresh) = fresh_list(current.compute) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -472,7 +492,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list_for(this) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
@@ -546,7 +566,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list_for(this) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
@@ -679,7 +699,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list_of(compute_list(kind)) {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -804,7 +824,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                last: u64::from(list.named(crate::host::legal_state(texture, wanted))),
             })
         }
         1 => Some(Barrier {
@@ -895,7 +915,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(texture, state);
+        let state = list.named(crate::host::legal_state(texture, state));
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
@@ -2287,7 +2307,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list(current.compute) else {
             return;
         };
         current.close();

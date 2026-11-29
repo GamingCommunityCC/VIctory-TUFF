@@ -89,6 +89,43 @@ pub(crate) const COMPUTE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 
 /// The pixel shader's read state.
 const PIXEL_READ: u32 = 0x80;
 
+/// The depth read state.
+const DEPTH_READ: u32 = 0x20;
+
+/// With [`real`]: a state a compute list ([`real`]) asked for that it may
+/// not name (other than the pixel shader's and the depth read, which are
+/// dropped as a matter of course: the other read is kept); the texture
+/// went to what was left. And twins of depth textures a compute list did
+/// not bring up to date.
+static REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `state` as a list of the compute queue names it ([`real`]): the states
+/// a compute list may not name are left out (the non-pixel read stays of
+/// the two read states).
+pub(crate) fn compute_state(state: u32) -> u32 {
+    if state & !(COMPUTE_STATES | PIXEL_READ | DEPTH_READ) != 0 {
+        let n = REFUSED[0].fetch_add(1, Relaxed);
+        if n < 4 {
+            tracing::warn!(state = format_args!("{state:#x}"), "a compute list asked a texture for a drawing state: left out (VICTORY_ASYNC_QUEUE=1)");
+        }
+    }
+    state & COMPUTE_STATES
+}
+
+/// Whether a compute list may name `state` ([`COMPUTE_STATES`]; 0, common, too).
+pub(crate) fn compute_legal(state: u32) -> bool {
+    state & !COMPUTE_STATES == 0
+}
+
+/// A compute list ([`real`]) used a depth texture with a colour twin: the
+/// twin is not brought up to date there (a drawn pass).
+pub(crate) fn twin_refused() {
+    let n = REFUSED[1].fetch_add(1, Relaxed);
+    if n < 4 {
+        tracing::warn!("a compute list used a depth texture with a colour twin: the twin is not brought up to date there (VICTORY_ASYNC_QUEUE=1)");
+    }
+}
+
 /// What [`READ`] and [`STATE`] say of a texture a list begins with `first`
 /// and ends with `last`.
 pub(crate) fn holds_of(first: u32, last: u32) -> u8 {
@@ -171,15 +208,10 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// Places the submission `ask` sent now; `finished`: the submissions up to
-    /// this number have finished (nothing waits for them).
-    pub(crate) fn place(&mut self, ask: &Ask, finished: u64) -> Placed {
-        let engine = match ask.title {
-            Some(COMPUTE) if ask.holds & (STATE | TWINS) == 0 => Engine::Compute,
-            _ => Engine::Direct,
-        };
-        let (q, o) = (engine as usize, 1 - engine as usize);
-        // What it has to come behind, on the other queue: the highest value.
+    /// What `ask`, going to `engine`, has to come behind on the other queue:
+    /// the highest value there, and why.
+    fn need(&self, ask: &Ask, engine: Engine, finished: u64) -> Option<(u64, Why)> {
+        let o = 1 - engine as usize;
         let mut need: Option<(u64, Why)> = None;
         let mut behind = |dep: Option<Sent>, why: Why| {
             if let Some((number, on, value)) = dep
@@ -209,13 +241,48 @@ impl Plan {
             let at = self.recent.partition_point(|s| s.0 < ask.after);
             behind(self.recent.get(at).copied().filter(|s| s.0 == ask.after), Why::Value);
         }
+        need
+    }
+
+    /// Places the submission `ask` on `engine` ([`real`]): `value` is the
+    /// value signalled behind it there. What comes back is the other
+    /// queue's value to wait for first, if one is new.
+    pub(crate) fn place_at(&mut self, ask: &Ask, engine: Engine, value: u64, finished: u64) -> Option<(u64, Why)> {
+        let q = engine as usize;
+        let wait = self.need(ask, engine, finished).filter(|&(v, _)| v > self.waited[q]);
+        if let Some((v, _)) = wait {
+            self.waited[q] = v;
+        }
+        self.sent[q] = value;
+        self.note(ask, (ask.number, engine, value), finished);
+        wait
+    }
+
+    /// Queue `engine` waits behind the other's `value` already.
+    pub(crate) fn waited(&mut self, engine: Engine, value: u64) {
+        let q = engine as usize;
+        self.waited[q] = self.waited[q].max(value);
+    }
+
+    /// Places the submission `ask` sent now; `finished`: the submissions up to
+    /// this number have finished (nothing waits for them).
+    pub(crate) fn place(&mut self, ask: &Ask, finished: u64) -> Placed {
+        let engine = match ask.title {
+            Some(COMPUTE) if ask.holds & (STATE | TWINS) == 0 => Engine::Compute,
+            _ => Engine::Direct,
+        };
+        let q = engine as usize;
+        // What it has to come behind, on the other queue: the highest value.
+        let mut need = self.need(ask, engine, finished);
         if engine == Engine::Compute && ask.holds & NOW != 0 {
             // A list of the direct queue's, after everything sent there,
             // with a signal of its own.
             self.sent[Engine::Direct as usize] += 1;
-            let handoff = (u64::MAX, Engine::Direct, self.sent[Engine::Direct as usize]);
-            self.last[Engine::Direct as usize] = Some(handoff);
-            behind(Some(handoff), Why::Handoff);
+            let value = self.sent[Engine::Direct as usize];
+            self.last[Engine::Direct as usize] = Some((u64::MAX, Engine::Direct, value));
+            if need.is_none_or(|(v, _)| value > v) {
+                need = Some((value, Why::Handoff));
+            }
         }
         let wait = need.filter(|&(value, _)| value > self.waited[q]);
         if let Some((value, _)) = wait {
@@ -223,6 +290,17 @@ impl Plan {
         }
         self.sent[q] += 1;
         let sent = (ask.number, engine, self.sent[q]);
+        self.note(ask, sent, finished);
+        Placed {
+            engine,
+            value: self.sent[q],
+            wait,
+        }
+    }
+
+    /// Remembers `sent` ([`Plan::need`] of later submissions).
+    fn note(&mut self, ask: &Ask, sent: Sent, finished: u64) {
+        let q = sent.1 as usize;
         self.last[q] = Some(sent);
         if ask.card {
             self.card[q] = Some(sent);
@@ -236,11 +314,6 @@ impl Plan {
         self.recent.push_back(sent);
         if self.recent.len() > REMEMBERED {
             self.recent.pop_front();
-        }
-        Placed {
-            engine,
-            value: self.sent[q],
-            wait,
         }
     }
 }
@@ -257,8 +330,7 @@ impl Plan {
 /// Whether giving it a host queue of its own is worth the work it takes is
 /// what this plan is for: how many submissions would go there, how many
 /// would stay for what they hold, and how many waits between the queues
-/// it would take. `VICTORY_ASYNC_QUEUE=1` (the queue itself) is not built:
-/// it plans and says so.
+/// it would take. `VICTORY_ASYNC_QUEUE=1` is the queue itself ([`real`]).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_ASYNC_QUEUE").as_deref() {
@@ -266,15 +338,35 @@ pub(crate) fn on() -> bool {
             tracing::info!("submissions are planned for a compute queue beside the direct queue (VICTORY_ASYNC_QUEUE=plan); everything runs as before");
             true
         }
-        Ok("1") => {
-            tracing::warn!(
-                "VICTORY_ASYNC_QUEUE=1: the title's compute work on a host compute queue is not built (its lists are recorded as \
-                 direct lists); planned only, as with VICTORY_ASYNC_QUEUE=plan, and everything runs on the direct queue"
-            );
-            true
-        }
+        Ok("1") => true,
         _ => false,
     })
+}
+
+/// Whether the title's compute queues' work runs on a compute queue of the
+/// host's (`VICTORY_ASYNC_QUEUE=1`; [`super::engines`]): their lists are
+/// recorded as compute lists, in the states a compute list may name (a
+/// texture is read in the non-pixel read state alone), and a submission of
+/// them goes there:
+///
+/// - what a compute list cannot do ahead of it goes to the direct queue
+///   first: the moves of textures out of drawing states (their prelude's
+///   part, [`COMPUTE_STATES`]) and the steps done on the card for it;
+/// - then a signal on the direct queue, which the compute queue waits for:
+///   everything sent to the direct queue before (by any path of ours:
+///   uploads, tile mappings, copies in the card's memory) has run when the
+///   compute lists begin, as with the one queue;
+/// - the compute lists, and a signal of the compute queue's fence;
+/// - the compare of copies in the card's memory behind them, if there is
+///   one, on the direct queue, after a wait for that signal.
+///
+/// The direct queue's submissions wait for the compute queue only where
+/// [`Plan`] finds a reason (copies in the card's memory, steps on the card,
+/// a texture both name, a memory value a compute flight writes, ours):
+/// that is where the two overlap.
+pub(crate) fn real() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ASYNC_QUEUE").is_ok_and(|v| v == "1"))
 }
 
 thread_local! {
@@ -438,9 +530,193 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
     }
 }
 
+/// With [`real`]: since the last frame line, submissions on the compute
+/// queue, of them with a part on the direct queue first (prelude moves,
+/// steps on the card) and with a compare behind them; submissions of the
+/// direct queue, of them that waited for the compute queue, by [`Why`].
+static REAL: [AtomicU64; 6 + WHYS] = [const { AtomicU64::new(0) }; 6 + WHYS];
+
+/// With [`real`]: places a submission sent now ([`Plan::place_at`]) on
+/// `engine`, with `value` signalled behind it there; `number`, `card`,
+/// `steps` as in [`Ask`]. For the direct queue: the compute queue's value it
+/// has to wait for first, if any.
+pub(crate) fn place_real(probe: &Probe, number: u64, card: bool, steps: bool, engine: Engine, value: u64, finished: u64) -> Option<u64> {
+    let ask = Ask {
+        number,
+        title: probe.title.map(|t| t.0),
+        holds: probe.holds,
+        card,
+        steps,
+        tiles: TILES.load(Relaxed) != probe.tiles,
+        textures: &probe.textures,
+        after: probe.title.map_or(0, |t| t.1),
+    };
+    let wait = {
+        let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+        plan.get_or_insert_with(Plan::default).place_at(&ask, engine, value, finished)
+    };
+    match engine {
+        Engine::Compute => {
+            REAL[0].fetch_add(1, Relaxed);
+            None
+        }
+        Engine::Direct => {
+            REAL[3].fetch_add(1, Relaxed);
+            let (value, why) = wait?;
+            REAL[4].fetch_add(1, Relaxed);
+            REAL[6 + why as usize].fetch_add(1, Relaxed);
+            Some(value)
+        }
+    }
+}
+
+/// With [`real`]: the compute queue was made to wait for the direct queue's
+/// `value` (all it had been given); `first`: it had a part there first;
+/// `behind`: a compare goes behind it there; `mixed`: the title's direct
+/// lists were in it too.
+pub(crate) fn compute_waited(value: u64, first: bool, behind: bool, mixed: bool) {
+    let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    plan.get_or_insert_with(Plan::default).waited(Engine::Compute, value);
+    drop(plan);
+    if first {
+        REAL[1].fetch_add(1, Relaxed);
+    }
+    if behind {
+        REAL[2].fetch_add(1, Relaxed);
+    }
+    if mixed {
+        REAL[5].fetch_add(1, Relaxed);
+    }
+}
+
+/// Whether the title's compute lists are recorded as compute lists now
+/// ([`real`]; `crate::list::compute_list`). With
+/// `VICTORY_ASYNC_AB=<seconds>` it changes every so many seconds, the
+/// compute queue on first, and each phase's frames are logged at its end
+/// ([`ab_frame`]): one run measures both in the same scenes.
+pub(crate) fn active() -> bool {
+    !AB_OFF.load(Relaxed)
+}
+
+static AB_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The phase length of `VICTORY_ASYNC_AB` (`None`: no switching).
+fn ab_seconds() -> Option<f64> {
+    static SECONDS: OnceLock<Option<f64>> = OnceLock::new();
+    *SECONDS.get_or_init(|| {
+        let s = std::env::var("VICTORY_ASYNC_AB").ok()?.trim().parse::<f64>().ok().filter(|s| *s >= 5.0)?;
+        tracing::info!(seconds = s, "the compute queue is switched on and off every so many seconds (VICTORY_ASYNC_AB)");
+        Some(s)
+    })
+}
+
+/// What a phase of [`active`] has seen: its start, frames' times and draws.
+struct AbPhase {
+    started: std::time::Instant,
+    last: Option<std::time::Instant>,
+    frames: Vec<f32>,
+    draws: u64,
+}
+
+/// Since the start, per side (on, off): frames, their milliseconds, draws.
+static AB_SUMS: Mutex<[(u64, f64, u64); 2]> = Mutex::new([(0, 0.0, 0); 2]);
+
+/// A frame of the title's began (`crate::frame::pacing`); `draws`: the draws
+/// of ours so far ([`crate::draw::drawn`]).
+pub(crate) fn ab_frame(draws: u64) {
+    let Some(seconds) = ab_seconds().filter(|_| real()) else {
+        return;
+    };
+    static PHASE: Mutex<Option<(AbPhase, u64)>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+    let (p, drawn_at) = phase.get_or_insert_with(|| {
+        (AbPhase { started: now, last: None, frames: Vec::new(), draws: 0 }, draws)
+    });
+    // The phase's first second is left out: lists of the other side still run.
+    if let Some(last) = p.last.replace(now)
+        && now.duration_since(p.started).as_secs_f64() > 1.0
+    {
+        let ms = now.duration_since(last).as_secs_f32() * 1e3;
+        if ms < 2000.0 {
+            p.frames.push(ms);
+            p.draws += draws.saturating_sub(*drawn_at);
+        }
+    }
+    *drawn_at = draws;
+    if now.duration_since(p.started).as_secs_f64() < seconds {
+        return;
+    }
+    let on = active();
+    let mut frames = std::mem::take(&mut p.frames);
+    let n = frames.len();
+    if n >= 20 {
+        let sum: f32 = frames.iter().sum();
+        frames.sort_unstable_by(|a, b| b.total_cmp(a));
+        let rate = |slice: &[f32]| 1000.0 * slice.len() as f32 / slice.iter().sum::<f32>().max(1e-3);
+        let draws = p.draws as f64 / n as f64;
+        let mut sums = AB_SUMS.lock().unwrap_or_else(|e| e.into_inner());
+        let side = &mut sums[usize::from(!on)];
+        side.0 += n as u64;
+        side.1 += f64::from(sum);
+        side.2 += p.draws;
+        let fps = |s: (u64, f64, u64)| if s.1 > 0.0 { 1000.0 * s.0 as f64 / s.1 } else { 0.0 };
+        let per_draw = |s: (u64, f64, u64)| if s.2 > 0 { 1000.0 * s.1 / s.2 as f64 } else { 0.0 };
+        tracing::info!(
+            "compute queue {} for {:.0} s (VICTORY_ASYNC_AB): {:.1} fps, 10% low {:.1}, 1% low {:.1}, {draws:.0} draws a frame, \
+             {:.2} us a draw; since the start: on {:.1} fps at {:.2} us a draw ({} frames), off {:.1} fps at {:.2} us a draw ({} frames)",
+            if on { "on" } else { "off" },
+            seconds,
+            rate(&frames),
+            rate(&frames[..(n / 10).max(1)]),
+            rate(&frames[..(n / 100).max(1)]),
+            1000.0 * f64::from(sum) / p.draws.max(1) as f64,
+            fps(sums[0]),
+            per_draw(sums[0]),
+            sums[0].0,
+            fps(sums[1]),
+            per_draw(sums[1]),
+            sums[1].0,
+        );
+    }
+    AB_OFF.store(on, Relaxed);
+    *p = AbPhase { started: now, last: None, frames: Vec::new(), draws: 0 };
+}
+
+/// [`line`] with [`real`].
+fn real_line(frames: f64) {
+    let s: Vec<f64> = REAL.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let w = |why: Why| s[6 + why as usize];
+    tracing::info!(
+        "two host queues per frame (VICTORY_ASYNC_QUEUE=1): {:.1} submissions on the compute queue, {:.1} of them with a part on \
+         the direct queue first (textures moved out of drawing states, steps on the card), {:.1} with a compare behind them there, {:.1} with direct lists of the title's too; \
+         {:.1} on the direct queue, {:.1} of them waited for the compute queue: for copies in the card's memory {:.1}, steps on the \
+         card {:.1}, textures {:.1}, memory values a compute flight writes {:.1}, tile mappings {:.1}, ours {:.1}; since the \
+         start, drawing states compute lists asked for and were not given {}, depth twins they did not bring up to date {}",
+        s[0],
+        s[1],
+        s[2],
+        s[5],
+        s[3],
+        s[4],
+        w(Why::Card),
+        w(Why::Steps),
+        w(Why::Texture),
+        w(Why::Value),
+        w(Why::Tiles),
+        w(Why::Ours),
+        REFUSED[0].load(Relaxed),
+        REFUSED[1].load(Relaxed),
+    );
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     if !on() {
+        return;
+    }
+    if real() {
+        real_line(frames);
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
@@ -616,6 +892,40 @@ mod tests {
         assert_eq!((n.engine, n.wait), (Engine::Compute, Some((5, Why::Handoff))));
         let after = plan.place(&ask(5, DIRECT), 0);
         assert_eq!(after.value, 6);
+    }
+
+    /// With the queue itself the values are the submission count's: the
+    /// direct queue waits for a compute submission's value where they share
+    /// a texture, once, and not behind what the compute queue already
+    /// waited for.
+    #[test]
+    fn placed_at_the_counts_values() {
+        let mut plan = Plan::default();
+        let t = [0x40usize];
+        // Direct 1 (signal 1); compute 2 waits for direct 3, signals 4.
+        assert_eq!(plan.place_at(&Ask { textures: &t, ..ask(1, DIRECT) }, Engine::Direct, 1, 0), None);
+        plan.waited(Engine::Compute, 3);
+        assert_eq!(plan.place_at(&Ask { textures: &t, ..ask(2, COMPUTE_QUEUE) }, Engine::Compute, 4, 0), None);
+        // Direct 3 names the texture: behind the compute queue's 4.
+        let w = plan.place_at(&Ask { textures: &t, ..ask(3, DIRECT) }, Engine::Direct, 5, 0);
+        assert_eq!(w, Some((4, Why::Texture)));
+        // Again: waited already.
+        assert_eq!(plan.place_at(&Ask { textures: &t, ..ask(4, DIRECT) }, Engine::Direct, 6, 0), None);
+        // Finished: nothing to wait for.
+        plan.place_at(&Ask { textures: &t, ..ask(5, COMPUTE_QUEUE) }, Engine::Compute, 8, 0);
+        assert_eq!(plan.place_at(&Ask { textures: &t, ..ask(6, DIRECT) }, Engine::Direct, 9, 5), None);
+    }
+
+    /// What a compute list names: the non-pixel read alone of the two read
+    /// states, nothing of a drawing state.
+    #[test]
+    fn compute_lists_name_compute_states() {
+        assert_eq!(compute_state(0x40 | 0x80), 0x40);
+        assert_eq!(compute_state(0x20 | 0x40 | 0x80), 0x40);
+        assert_eq!(compute_state(0x8), 0x8);
+        assert_eq!(compute_state(0x400), 0x400);
+        assert_eq!(compute_state(0x4), 0);
+        assert!(compute_legal(0) && compute_legal(0x8 | 0x40) && !compute_legal(0x80) && !compute_legal(0x4));
     }
 
     /// The states a list begins and ends a texture with: the compute ones

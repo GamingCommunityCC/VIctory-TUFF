@@ -315,9 +315,60 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
+const AHEAD_GAP: usize = (1 << 20) / PAGE;
+// (8 MiB before: in an A/B on Series X, 2026-11-28, 1 MiB asked 1.3-1.65 GB a
+// frame against 1.8-1.95 GB, in 3.3-4.1 ms against 4.0-4.6, with more askings,
+// and the slowest tenth of the frames was shorter in every pair of phases.)
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// [`AHEAD_GAP`], or `VICTORY_AHEAD_GAP_KB` (pages from it). Each asking walks
+/// the page tables of all it covers, gaps too: in the world on Series X a
+/// frame's 324 askings covered 1,923 MB to find 2,574 pages written, 4.5 ms
+/// of the submitting thread, which is the frame's wall there (2026-11-28).
+/// Diagnostics: `VICTORY_AB=<s>,VICTORY_AHEAD_GAP_SMALL` switches 1 MiB in.
+fn ahead_gap() -> usize {
+    #[cfg(feature = "diagnostics")]
+    if let Some(small) = crate::ab::pick("VICTORY_AHEAD_GAP_SMALL") {
+        return if small { (1 << 20) / PAGE } else { AHEAD_GAP };
+    }
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_AHEAD_GAP_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(AHEAD_GAP, |kb| (kb << 10) / PAGE)
+    })
+}
+
+/// `ranges` (pages, end not included) sorted and joined where they overlap
+/// or touch: the form the journal keeps the submission's asked ranges in
+/// ([`covered`]). Every one of them was asked under the same number
+/// (`Journal::ahead_asked`), so a range inside two that touch is as known as
+/// one inside either.
+fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Whether pages `[first, last)` lie in one of the asked ranges `ahead`
+/// ([`merged`] form), by a binary search. It was a scan of all of them for
+/// each refresh: with the submission's one asking (`ask_once`) they are the
+/// runs and the lone ranges of every list of it, and the scan was the
+/// largest part of `writes` and `nothing_new` on the submitting thread and
+/// its helpers (2026-11-27 profile: some 6 % of each).
+fn covered(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let i = ahead.partition_point(|&(a, _)| a <= first);
+    i > 0 && last <= ahead[i - 1].1
+}
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
@@ -344,13 +395,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let gap = ahead_gap();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -360,6 +412,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     note_hot(&written);
+    let asked = merged(asked);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = asked;
@@ -553,28 +606,40 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)]) {
     let _all = Asking::hold_all();
-    let mut ahead = {
+    let ahead = {
         let mut j = journal_mut();
         std::mem::take(&mut j.ahead)
     };
+    // In page order, so that a range asked here is found again by the next
+    // that it holds: `added` grows in order of first page.
+    let mut ranges: Vec<(usize, usize)> = ranges.iter().filter(|r| r.0 < r.1).copied().collect();
+    ranges.sort_unstable();
+    let mut added: Vec<(usize, usize)> = Vec::new();
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
-    for &(start, end) in ranges {
-        if start >= end || published(start, end) {
+    for (start, end) in ranges {
+        if published(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+        if !covered(&ahead, first, last)
+            && !added.last().is_some_and(|&(a, b)| a <= first && last <= b)
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);
-            ahead.push((first, last));
+            match added.last_mut() {
+                Some(last_run) if first <= last_run.1 => last_run.1 = last_run.1.max(last),
+                _ => added.push((first, last)),
+            }
         }
     }
+    let mut ahead = ahead;
+    ahead.extend(added);
+    let ahead = merged(ahead);
     note_hot(&written);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
@@ -660,9 +725,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    covered(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -681,7 +744,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| covered(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -765,7 +828,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !covered(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -5280,5 +5343,33 @@ mod many_askers_tests {
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::{covered, merged};
+
+    /// Asked ranges are kept sorted and joined; a range is known if it lies
+    /// in one of them, as the scan of every range found it.
+    #[test]
+    fn a_range_is_covered_as_the_scan_found_it() {
+        let ahead = merged(vec![(40, 50), (10, 20), (20, 25), (15, 18), (60, 61), (70, 70)]);
+        assert_eq!(ahead, vec![(10, 25), (40, 50), (60, 61)]);
+        let scan = |first: usize, last: usize| {
+            [(10, 20), (20, 25), (15, 18), (40, 50), (60, 61)].iter().any(|&(a, b)| a <= first && last <= b)
+        };
+        for first in 0..80 {
+            for last in first..80 {
+                // Inside the union of touching ranges is known too (all were
+                // asked under one number); everything the scan knew still is.
+                if scan(first, last) {
+                    assert!(covered(&ahead, first, last), "{first}..{last}");
+                }
+                let in_union = ahead.iter().any(|&(a, b)| a <= first && last <= b);
+                assert_eq!(covered(&ahead, first, last), in_union, "{first}..{last}");
+            }
+        }
+        assert!(!covered(&[], 1, 2));
     }
 }

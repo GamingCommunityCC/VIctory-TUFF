@@ -224,6 +224,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        pacing::frame();
         pace::begun();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
@@ -405,5 +406,220 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+}
+
+/// What a frame spent waiting on, for the slow-frame report of [`pacing`]:
+/// new memory made resident and mapped ([`crate::host::resident`],
+/// [`crate::host::mapped`]) and pipelines loaded or compiled, each counted on
+/// all threads and on the title's frame thread (the one that waits for the
+/// frame's origin) apart.
+pub(crate) mod spike {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// What is counted.
+    #[derive(Clone, Copy)]
+    pub(crate) enum K {
+        Resident = 0,
+        Mapped = 1,
+        Pipeline = 2,
+    }
+    pub(crate) const KINDS: usize = 3;
+
+    /// `[kind][0: all threads, 1: the frame thread][0: times, 1: µs]`.
+    static AT: [[[AtomicU64; 2]; 2]; KINDS] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 2] }; KINDS];
+
+    thread_local!(static FRAME_THREAD: Cell<bool> = const { Cell::new(false) });
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SLOW_FRAMES").is_none_or(|v| v != "0"))
+    }
+
+    /// The calling thread is the one frames are counted on.
+    pub(super) fn mark_frame_thread() {
+        FRAME_THREAD.with(|c| c.set(true));
+    }
+
+    pub(crate) fn add(k: K, us: u64) {
+        if !on() {
+            return;
+        }
+        let at = &AT[k as usize];
+        at[0][0].fetch_add(1, Relaxed);
+        at[0][1].fetch_add(us, Relaxed);
+        if FRAME_THREAD.with(Cell::get) {
+            at[1][0].fetch_add(1, Relaxed);
+            at[1][1].fetch_add(us, Relaxed);
+        }
+    }
+
+    /// The counts since the last take, zeroed.
+    pub(super) fn take() -> [[[u64; 2]; 2]; KINDS] {
+        let mut out = [[[0; 2]; 2]; KINDS];
+        for (k, at) in AT.iter().enumerate() {
+            for t in 0..2 {
+                for v in 0..2 {
+                    out[k][t][v] = at[t][v].swap(0, Relaxed);
+                }
+            }
+        }
+        out
+    }
+
+    /// The process's page faults so far (soft and hard: Windows counts both).
+    pub(super) fn page_faults() -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        u64::from(c.PageFaultCount)
+    }
+}
+
+/// The title's frame times and how even they are: every 10 s the average
+/// frame rate, the 10 % low and the 1 % low (the rate of the average of the
+/// slowest tenth and hundredth of the frames), and the longest frame. Only
+/// frames that drew the world count, by the time between origin waits.
+pub(crate) mod pacing {
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    struct Window {
+        last: Option<Instant>,
+        started: Option<Instant>,
+        ms: Vec<f32>,
+        /// Page faults at the last frame.
+        faults: u64,
+        /// Sums over the window's frames of what [`super::spike`] took:
+        /// `[kind][thread][times, µs]`, and page faults.
+        sum: [[[u64; 2]; 2]; super::spike::KINDS],
+        sum_faults: u64,
+        /// Slow frames reported in this window.
+        told: u32,
+    }
+
+    static WINDOW: Mutex<Window> = Mutex::new(Window {
+        last: None,
+        started: None,
+        ms: Vec::new(),
+        faults: 0,
+        sum: [[[0; 2]; 2]; super::spike::KINDS],
+        sum_faults: 0,
+        told: 0,
+    });
+
+    /// A frame at least this long is reported with what it waited on
+    /// (`VICTORY_SLOW_FRAME_MS`, 150 by default).
+    fn slow_ms() -> f32 {
+        static MS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        *MS.get_or_init(|| std::env::var("VICTORY_SLOW_FRAME_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(150.0))
+    }
+
+    /// `n waits µs` as `n in x ms (m in y ms on the frame thread)`.
+    fn said(at: [[u64; 2]; 2]) -> String {
+        format!(
+            "{} in {:.1} ms ({} in {:.1} ms on the frame thread)",
+            at[0][0],
+            at[0][1] as f64 / 1e3,
+            at[1][0],
+            at[1][1] as f64 / 1e3
+        )
+    }
+
+    pub(crate) fn frame() {
+        crate::host::two_queues::ab_frame(crate::draw::drawn());
+        let now = Instant::now();
+        let spikes = super::spike::on();
+        let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        if spikes {
+            super::spike::mark_frame_thread();
+        }
+        let (took, faults) = if spikes {
+            let f = super::spike::page_faults();
+            let d = f.saturating_sub(w.faults);
+            w.faults = f;
+            (super::spike::take(), d)
+        } else {
+            Default::default()
+        };
+        if let Some(last) = w.last.replace(now) {
+            let ms = now.duration_since(last).as_secs_f32() * 1e3;
+            // (menus, loading and pauses longer than 2 s are not play)
+            if ms < 2000.0 {
+                w.ms.push(ms);
+                if spikes {
+                    for (k, at) in took.iter().enumerate() {
+                        for t in 0..2 {
+                            for v in 0..2 {
+                                w.sum[k][t][v] += at[t][v];
+                            }
+                        }
+                    }
+                    w.sum_faults += faults;
+                    if ms >= slow_ms() && w.told < 30 {
+                        w.told += 1;
+                        use super::spike::K;
+                        tracing::info!(
+                            "slow frame of {ms:.0} ms (VICTORY_SLOW_FRAMES): new memory made resident {}; new card memory mapped {}; pipelines loaded or made {}; page faults {faults}",
+                            said(took[K::Resident as usize]),
+                            said(took[K::Mapped as usize]),
+                            said(took[K::Pipeline as usize]),
+                        );
+                    }
+                }
+            }
+        }
+        let started = *w.started.get_or_insert(now);
+        if now.duration_since(started).as_secs() < 10 {
+            return;
+        }
+        let mut ms = std::mem::take(&mut w.ms);
+        w.started = Some(now);
+        let sum = std::mem::take(&mut w.sum);
+        let sum_faults = std::mem::take(&mut w.sum_faults);
+        let told = std::mem::take(&mut w.told);
+        drop(w);
+        if ms.len() < 20 {
+            return;
+        }
+        if spikes {
+            use super::spike::K;
+            let n = ms.len() as f64;
+            let per = |at: [[u64; 2]; 2]| {
+                format!(
+                    "{:.2} in {:.2} ms ({:.2} in {:.2} ms on the frame thread)",
+                    at[0][0] as f64 / n,
+                    at[0][1] as f64 / n / 1e3,
+                    at[1][0] as f64 / n,
+                    at[1][1] as f64 / n / 1e3
+                )
+            };
+            tracing::info!(
+                "an average frame of the last 10 s (VICTORY_SLOW_FRAMES), to set the slow frames against: new memory made resident {}; new card memory mapped {}; pipelines loaded or made {}; page faults {:.0}; slow frames told {told}",
+                per(sum[K::Resident as usize]),
+                per(sum[K::Mapped as usize]),
+                per(sum[K::Pipeline as usize]),
+                sum_faults as f64 / n,
+            );
+        }
+        ms.sort_unstable_by(|a, b| b.total_cmp(a));
+        let rate = |slice: &[f32]| 1000.0 * slice.len() as f32 / slice.iter().sum::<f32>().max(1e-3);
+        let n = ms.len();
+        let tenth = &ms[..(n / 10).max(1)];
+        let hundredth = &ms[..(n / 100).max(1)];
+        let over = |limit: f32| ms.iter().filter(|&&m| m > limit).count();
+        tracing::info!(
+            frames = n,
+            "frame pacing, last 10 s: {:.1} fps average, 10% low {:.1}, 1% low {:.1}, longest frame {:.0} ms; frames over 50 ms {}, over 100 ms {}",
+            rate(&ms),
+            rate(tenth),
+            rate(hundredth),
+            ms[0],
+            over(50.0),
+            over(100.0)
+        );
     }
 }

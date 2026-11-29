@@ -67,6 +67,11 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
+            "VICTORY_WAVE_LOCAL_EARLY",
+            "VICTORY_WAVE64_PAIRED",
+            "VICTORY_PAIRED_EXCLUDE",
+            "VICTORY_PAIRED_ONLY",
+            "VICTORY_PAIRED_FORCE",
             "VICTORY_F16_NEAREST",
             "VICTORY_FILTER_3D",
             "VICTORY_HELPER_OWN",
@@ -109,6 +114,17 @@ fn build() -> [u8; 32] {
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
+}
+
+/// What names a container that did not translate, for the list of them that
+/// pipelines from pieces keep between runs (`pipeline::pieces`): the
+/// container's BLAKE3 under the translator's identity ([`build`]), so that a
+/// changed translator or setting never meets an entry of an older one.
+pub(crate) fn untranslated_key(container: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build());
+    hash.update(blake3::hash(container).as_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// Puts the translation of `container` into the cache before any title asks

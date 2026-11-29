@@ -3,6 +3,23 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+// Agility SDK opt-in (from ScarlettPort's `apps/scarlett/src/main.rs`): Windows 10 needs the
+// D3D12 runtime from .\D3D12\ next to the executable; its inbox D3D12 refuses the root signatures
+// the translator makes (heap directly indexed: "Unsupported bit-flag set (root signature flags
+// c01)", the title's pipeline is then null and it crashes). `build.rs` exports both for link.exe.
+#[repr(transparent)]
+pub struct SdkPath(*const u8);
+unsafe impl Sync for SdkPath {}
+
+#[used]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKVersion: u32 = 614;
+
+#[used]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr().cast());
 mod census;
 mod inspect;
 #[cfg(windows)]

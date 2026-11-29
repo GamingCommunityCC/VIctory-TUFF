@@ -84,6 +84,8 @@ fn helper_priority() -> Option<i32> {
 }
 
 fn ask(what: &str, from: u32) {
+    #[cfg(feature = "diagnostics")]
+    crate::stacksample::note_thread(1, what);
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
     if let Some(priority) = helper_priority() {
         // SAFETY: this thread's own priority.

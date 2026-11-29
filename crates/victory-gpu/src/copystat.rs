@@ -1024,6 +1024,7 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
 
 /// A list call on this thread that began at `started` has returned.
 pub(crate) fn recorded(started: std::time::Instant) {
+    crate::stacksample::note_thread(0, "title");
     let took = started.elapsed();
     let ns = took.as_nanos() as u64;
     crate::timeline::called(took);

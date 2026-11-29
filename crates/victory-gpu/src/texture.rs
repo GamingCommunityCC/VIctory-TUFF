@@ -91,6 +91,10 @@ pub(crate) struct Staging {
     /// recorded again about a second later if the card has room by then
     /// ([`upload`]).
     waiting: std::sync::atomic::AtomicU64,
+    /// The most detailed level (of the texture, not of this copy) that held
+    /// data at the last detiling, when a more detailed one held none
+    /// ([`first_with_data`]); 0 otherwise.
+    data_from: std::sync::atomic::AtomicU32,
     /// Recorded for a one-shot decoration bake (`BAKING`): submission-time
     /// refresh must wait for title memory to stop remapping
     /// (`title_memory_reading`) instead of taking `no_wait()` /
@@ -1760,7 +1764,332 @@ impl Staging {
                 return;
             }
         }
+        if zero_levels::on() {
+            self.note_zero_levels(held);
+        }
+        if zero_clamp() && held == u32::MAX {
+            self.note_data_from();
+        }
     }
+
+    /// [`Staging::data_from`] from what was just detiled: the levels of slice
+    /// 0 of a 2D texture, from the most detailed on, up to the first with
+    /// data. A texture whose least detailed level is empty too is left alone
+    /// (nothing streamed yet, or black by design). When more detailed levels
+    /// came, the slots that show the texture are made again
+    /// (`descriptor::host::remapped`), so their views take them.
+    fn note_data_from(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let levels = (self.mips - self.first) as usize;
+        let was = self.data_from.load(Relaxed);
+        let now = if levels < 2
+            || self.footprints.len() < levels
+            || self.layout.desc.dimension != victory_formats::texture::Dimension::Tex2d
+        {
+            0
+        } else {
+            let level = |i: usize| -> &[u8] {
+                let footprint = self.footprints[i];
+                let len = (footprint.Footprint.RowPitch as usize * self.rows[i] as usize * footprint.Footprint.Depth as usize)
+                    .min(self.bytes.saturating_sub(footprint.Offset) as usize);
+                // SAFETY: the subresource's part of the mapped staging buffer.
+                unsafe { std::slice::from_raw_parts(self.data.add(footprint.Offset as usize), len) }
+            };
+            if zero_levels::zero(level(levels - 1)) {
+                0
+            } else {
+                let i = (0..levels).find(|&i| !zero_levels::zero(level(i))).unwrap_or(0);
+                if i > 0 { self.first + i as u32 } else { 0 }
+            }
+        };
+        if now != was {
+            self.data_from.store(now, Relaxed);
+            if now > was {
+                ZERO_CLAMPED[0].fetch_add(1, Relaxed);
+            }
+        }
+        // Views handed out clamped (by this staging or an earlier one of the
+        // same memory) are made again once the levels are there: the levels
+        // mostly come with a new staging of the texture, whose own `was` is 0,
+        // and the clamped views stayed blurry for good (2026-11-28: clamped 40,
+        // made sharper 0; the shower curtain).
+        if now == 0 || now < was {
+            let at = self.memory as usize;
+            let lifted = {
+                let mut handed = CLAMPED_AT.lock().unwrap_or_else(|e| e.into_inner());
+                match handed.as_mut().and_then(|h| h.get(&at).copied()) {
+                    Some(level) if now < level => {
+                        if now == 0 {
+                            handed.as_mut().map(|h| h.remove(&at));
+                        } else {
+                            handed.as_mut().map(|h| h.insert(at, now));
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if lifted {
+                ZERO_CLAMPED[1].fetch_add(1, Relaxed);
+                crate::descriptor::host::remapped(at, self.read);
+            }
+        }
+    }
+
+    /// `VICTORY_ZERO_LEVELS=1`: whether the most detailed level staged is all
+    /// zero while the least detailed one is not ([`zero_levels`]).
+    fn note_zero_levels(&self, held: u32) {
+        let levels = (self.mips - self.first) as usize;
+        if levels < 3 || self.footprints.len() < levels || held != u32::MAX {
+            return;
+        }
+        let level = |i: usize| -> &[u8] {
+            let footprint = self.footprints[i];
+            let len = (footprint.Footprint.RowPitch as usize * self.rows[i] as usize * footprint.Footprint.Depth as usize)
+                .min(self.bytes.saturating_sub(footprint.Offset) as usize);
+            // SAFETY: the subresource's part of the mapped staging buffer.
+            unsafe { std::slice::from_raw_parts(self.data.add(footprint.Offset as usize), len) }
+        };
+        // 16-byte blocks (BC2, BC3, BC5, BC6H, BC7): the share of blocks all
+        // zero in the most detailed level against the least detailed one of
+        // 16 blocks or more. A BC7 block of zeros is a reserved mode, black.
+        let format = self.footprints[0].Footprint.Format.0;
+        if matches!(format, 73..=78 | 82..=84 | 94..=99) {
+            let share = |bytes: &[u8]| {
+                let (blocks, _) = bytes.as_chunks::<16>();
+                let zero = blocks.iter().filter(|b| b.iter().all(|&x| x == 0)).count();
+                (zero, blocks.len())
+            };
+            let (z0, n0) = share(level(0));
+            if let Some(low) = (0..levels).rev().find(|&i| level(i).len() >= 16 * 16) {
+                let (zl, nl) = share(level(low));
+                zero_levels::note_blocks(format, n0, z0, nl, zl, || {
+                    let f = self.footprints[0].Footprint;
+                    (self.memory as usize, format!("{}x{} levels {}..{} format {format} low level {}", f.Width, f.Height, self.first, self.mips, self.first + low as u32))
+                });
+            }
+        }
+        let top = zero_levels::zero(level(0));
+        let bottom = zero_levels::zero(level(levels - 1));
+        let f = self.footprints[0].Footprint;
+        zero_levels::note(
+            self.memory as usize,
+            self.read,
+            top && !bottom,
+            || zero_levels::Entry {
+                layout: self.layout.clone(),
+                mip: self.first,
+                pitch: f.RowPitch as usize,
+                bytes: f.RowPitch as usize * self.rows[0] as usize * f.Depth as usize,
+                what: format!("{:?} {}x{} levels {}..{} format {}", self.layout.desc.dimension, f.Width, f.Height, self.first, self.mips, f.Format.0),
+                since: crate::frame::current(),
+                looked: 0,
+                title_at: None,
+            },
+        );
+    }
+}
+
+/// `VICTORY_ZERO_LEVELS=1` (diagnostics, any build): textures whose most
+/// detailed level was staged all zero while their least detailed one was
+/// not ("textures that go dark up close", 2026-11-28). Each is looked at
+/// again in title memory some frames later: if the level is there then and
+/// no staging since filled it, the update was missed and it is said
+/// (`MISSED`); a later staging with the level is said as filled.
+pub(crate) mod zero_levels {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) struct Entry {
+        pub(crate) layout: victory_formats::texture::Layout,
+        pub(crate) mip: u32,
+        pub(crate) pitch: usize,
+        pub(crate) bytes: usize,
+        pub(crate) what: String,
+        pub(crate) since: u64,
+        pub(crate) looked: u32,
+        /// When title memory was first seen holding the level.
+        pub(crate) title_at: Option<u64>,
+    }
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_ZERO_LEVELS").is_some_and(|v| v == "1"))
+    }
+
+    /// Pending textures by title address: (bytes read, entry).
+    static PENDING: Mutex<Option<HashMap<usize, (usize, Entry)>>> = Mutex::new(None);
+    /// Frames between title memory holding a level and its staging.
+    static LAGS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    /// Noted, filled later, missed, still zero when given up on.
+    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    /// By format: textures looked at; those whose most detailed level had a
+    /// quarter or more of its blocks all zero while a less detailed one had
+    /// under 2 %.
+    static BLOCKS: Mutex<Option<HashMap<i32, [u64; 2]>>> = Mutex::new(None);
+
+    pub(crate) fn note_blocks(format: i32, n0: usize, z0: usize, nl: usize, zl: usize, what: impl FnOnce() -> (usize, String)) {
+        let suspect = n0 > 0 && z0 * 4 >= n0 && z0 < n0 && nl > 0 && zl * 50 < nl;
+        let mut map = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let e = map.get_or_insert_with(HashMap::new).entry(format).or_insert([0; 2]);
+        e[0] += 1;
+        if suspect {
+            e[1] += 1;
+            if e[1] <= 40 {
+                let (at, what) = what();
+                tracing::warn!(address = format_args!("{at:#x}"), zero_blocks_top = format_args!("{z0}/{n0}"), zero_blocks_low = format_args!("{zl}/{nl}"), what = %what, "zero blocks: the most detailed level of a block texture is partly zero blocks (black), a less detailed one is not");
+            }
+        }
+    }
+
+    fn blocks_summary() -> String {
+        let map = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<_> = map.as_ref().map(|m| m.iter().map(|(f, c)| (*f, *c)).collect()).unwrap_or_default();
+        v.sort_unstable();
+        v.iter().map(|(f, [n, s])| format!("format {f}: {s} of {n}")).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Whether `bytes` are zero (every 61st byte and the last, as a sample).
+    pub(crate) fn zero(bytes: &[u8]) -> bool {
+        !bytes.is_empty() && bytes.iter().step_by(61).all(|&b| b == 0) && bytes[bytes.len() - 1] == 0
+    }
+
+    pub(crate) fn note(at: usize, read: usize, zero_top: bool, entry: impl FnOnce() -> Entry) {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = pending.get_or_insert_with(HashMap::new);
+        if zero_top {
+            if !pending.contains_key(&at) && pending.len() < 8192 {
+                COUNTS[0].fetch_add(1, Relaxed);
+                pending.insert(at, (read, entry()));
+            }
+        } else if let Some((_, e)) = pending.remove(&at) {
+            let n = COUNTS[1].fetch_add(1, Relaxed);
+            let now = crate::frame::current();
+            let lag = e.title_at.map(|t| now.saturating_sub(t));
+            if lag.is_some() {
+                LAGS.lock().unwrap_or_else(|e| e.into_inner()).push(lag.unwrap_or(0));
+            }
+            if n < 64 {
+                tracing::info!(address = format_args!("{at:#x}"), frames = now.saturating_sub(e.since), title_had_it_frames_before = ?lag, what = %e.what, "zero levels: a texture's most detailed level was staged later");
+            }
+        }
+    }
+
+    /// Looks again, in title memory, at textures pending for 90 frames or
+    /// more (a few a call); called once a frame.
+    pub(crate) fn check() {
+        let now = crate::frame::current();
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        if now / 600 != TOLD.swap(now / 600, Relaxed) {
+            let [clamped, sharper] = super::ZERO_CLAMPED.each_ref().map(|c| c.load(Relaxed));
+            if clamped + sharper > 0 {
+                tracing::info!(clamped, sharper, "textures shown from their first level with data while their most detailed ones were empty (VICTORY_ZERO_CLAMP), since the start; made sharper again when the levels came");
+            }
+        }
+        if !on() {
+            return;
+        }
+        let due: Vec<(usize, usize, victory_formats::texture::Layout, u32, usize, usize)> = {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pending) = pending.as_mut() else { return };
+            pending
+                .iter_mut()
+                .filter(|(_, (_, e))| e.title_at.is_none() && now.saturating_sub(e.since) >= 2u64 << e.looked.min(8))
+                .take(16)
+                .map(|(&at, (read, e))| {
+                    e.looked += 1;
+                    (at, *read, e.layout.clone(), e.mip, e.pitch, e.bytes)
+                })
+                .collect()
+        };
+        for (at, read, layout, mip, pitch, bytes) in due {
+            let mut tiled = vec![0u8; read];
+            crate::host::copy_mapped(tiled.as_mut_ptr(), at as *const u8, read, false);
+            let mut linear = vec![0u8; bytes];
+            let there = layout.detile(&tiled, mip, 0, &mut linear, pitch, bytes).is_ok() && !zero(&linear);
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pending) = pending.as_mut() else { return };
+            if there {
+                if let Some((_, e)) = pending.get_mut(&at) {
+                    e.title_at = Some(now);
+                }
+            } else if pending.get(&at).is_some_and(|(_, e)| e.looked >= 12) {
+                pending.remove(&at);
+                COUNTS[3].fetch_add(1, Relaxed);
+            }
+        }
+        // Held by the title for 300 frames and still not staged: missed.
+        {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = pending.as_mut() {
+                let missed: Vec<usize> = pending
+                    .iter()
+                    .filter(|(_, (_, e))| e.title_at.is_some_and(|t| now.saturating_sub(t) >= 300))
+                    .map(|(&at, _)| at)
+                    .collect();
+                for at in missed {
+                    if let Some((_, e)) = pending.remove(&at) {
+                        let n = COUNTS[2].fetch_add(1, Relaxed);
+                        if n < 200 {
+                            tracing::warn!(address = format_args!("{at:#x}"), frames = now.saturating_sub(e.since), what = %e.what, "zero levels: MISSED - the title has had this texture's most detailed level for 300 frames, the card still shows it zero");
+                        }
+                    }
+                }
+            }
+        }
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if now / 600 != SAID.swap(now / 600, Relaxed) {
+            let mut lags = LAGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            lags.sort_unstable();
+            if !lags.is_empty() {
+                tracing::info!(n = lags.len(), median = lags[lags.len() / 2], p90 = lags[lags.len() * 9 / 10], max = lags[lags.len() - 1], "zero levels: frames from the title holding a level to its staging");
+            }
+            let [noted, filled, missed, gone] = COUNTS.each_ref().map(|c| c.load(Relaxed));
+            let left = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len);
+            tracing::info!(noted, filled, missed, still_zero = gone, pending = left, "zero levels: textures staged with an empty most detailed level");
+            tracing::info!("zero blocks by format (textures with a partly black most detailed level, of all looked at): {}", blocks_summary());
+        }
+    }
+}
+
+/// `VICTORY_ZERO_CLAMP` (on unless `0`): a texture whose most detailed
+/// levels are empty in title memory while a less detailed one holds data
+/// (streamed in later, seconds after the texture is shown) is shown from its
+/// first level with data, as the console's streaming shows a blurrier level
+/// first. Shown whole, the empty levels read as black up close (textures
+/// that "go dark when you come close", 2026-11-28).
+pub(crate) fn zero_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ZERO_CLAMP").is_none_or(|v| v != "0"))
+}
+
+/// Title memory of textures whose views were handed out from a later level
+/// ([`first_with_data`]), with that level.
+static CLAMPED_AT: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+
+/// Textures shown from a later level for empty ones, and made sharper again.
+pub(crate) static ZERO_CLAMPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The level `resource`'s views start at for want of data in the levels
+/// before it ([`zero_clamp`]), if any.
+pub(crate) fn first_with_data(resource: This) -> Option<u32> {
+    if !zero_clamp() {
+        return None;
+    }
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let staging = map.as_ref()?.get(&(resource as usize))?;
+    let from = staging.data_from.load(std::sync::atomic::Ordering::Relaxed);
+    if from == 0 {
+        return None;
+    }
+    CLAMPED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(staging.memory as usize, from);
+    Some(from)
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
@@ -2221,6 +2550,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
+        data_from: std::sync::atomic::AtomicU32::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
     map.insert(resource as usize, s.clone());

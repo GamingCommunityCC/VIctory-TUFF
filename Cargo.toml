@@ -77,3 +77,11 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# The release build with whole-program optimization: one code-generation unit and LTO across
+# crates (`cargo build --profile fast -p victory`, with RUSTFLAGS=-Ctarget-cpu=native for this
+# PC's processor only). From VIctoryUnified, measured there 60.2 -> 55.9 ms a frame.
+[profile.fast]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

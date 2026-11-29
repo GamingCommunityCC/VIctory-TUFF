@@ -22,6 +22,7 @@ pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
+    pieces,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -36,3 +37,6 @@ pub enum ShaderError {
     #[error("GFX10 code at {offset:#x}: {what} is not supported")]
     Unsupported { offset: usize, what: &'static str },
 }
+
+#[cfg(all(test, windows))]
+mod agility_test;

@@ -223,6 +223,11 @@ Texture2D<float> depth : register(t0);
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
+// After the shares: the brightest that the visible surfaces (not the sky)
+// sent out lately, fading (`mean`), for `raise`; then the sky's light as
+// last seen (fading) and in `a` the share of the cells that are sky now.
+#define REF (SHARES + 25 * CELLS)
+#define SKY (REF + 1)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -260,10 +265,62 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    // And the share of the cells that are sky (from where `place` put them,
+    // the frame before): kept as 1 + that share in `a` (which says the mean
+    // was made), for `reflect_light` to tell the open air from a room. Kept
+    // as the most of lately, fading by half in some 400 frames: looking down
+    // in the open is not a room.
+    float sky = 0;
+    float3 surfaces = 0;
+    float seen_surfaces = 0;
+    float3 skies = 0;
+    float far = 0;
+    float top = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        sum += cells[i].rgb;
+        float z = cells[CELLS + 1 + i].z;
+        far += z > 15.0 && z < 999.0 ? 1.0 : 0.0;
+        // (cells row by row from the top of the picture)
+        top += i < CX * (CY / 3) && z > 15.0 ? 1.0 : 0.0;
+        if (z >= 999.0) {
+            sky += 1.0;
+            skies += cells[i].rgb;
+        } else {
+            surfaces += cells[i].rgb;
+            seen_surfaces += 1.0;
+        }
+    }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float sky_was = was.a > 1.0 ? was.a - 1.0 : 0.0;
+    // In a room (no sky, nothing seen farther than 15 m) the open air is
+    // forgotten within a second or so: kept for 20 s there, reflections
+    // indoors took the sky's light after coming in (2026-11-28).
+    // What the top third of the picture shows tells a room from the open
+    // air better than the whole: outdoors, even looking down at the ground,
+    // it holds sky or things far away; in a room, walls, with a window or a
+    // doorway here and there. Taken over the whole picture, the doorway and
+    // windows of the house (more than a twentieth far) kept it "outdoors":
+    // the floor's reflection rays that found nothing took the sky's light,
+    // white noise on the boards (2026-11-28, the house, with and without
+    // the reflection stand-in). Sky seen through a window does not count.
+    float open_now = saturate((top / (CX * (CY / 3)) - 0.2) / 0.3);
+    bool room = open_now == 0.0;
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0 + max(sky / CELLS * open_now, sky_was * (room ? 0.95 : 0.9983)));
+    // The brightest the visible surfaces were lately, fading by half in some
+    // 400 frames: `raise` lets the title's own light (the sky's, outdoors)
+    // up to it. Bounded by the estimate alone, which is what is on screen,
+    // looking down at ground in shade made everything there black: only
+    // dark surfaces seen, the sky's light held down to them (2026-11-28,
+    // "when the sun is not in the player's view").
+    float3 lit = seen_surfaces > 0.0 ? surfaces / seen_surfaces : 0.0;
+    float4 kept = cells[REF];
+    float3 faded = kept.a > 0.0 ? kept.rgb * 0.99827 : 0.0;
+    cells[REF] = float4(dot(lit, LUMA) >= dot(faded, LUMA) ? lit : faded, 1.0);
+    // The sky as seen: its light now if a twentieth of the cells or more
+    // show it, else as last seen, fading as the share of it remembered does.
+    float3 sky_seen = sky >= CELLS / 20.0 ? skies / sky : cells[SKY].rgb * 0.9983;
+    cells[SKY] = float4(sky_seen, sky / CELLS);
 }
 #endif
 
@@ -376,15 +433,56 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     // Radiance from the first moments: three times the direction's share
     // for an even spread of directions, a little less for a smooth image.
-    float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
-    found = clamp(found, 0.1 * all, 3.0 * all);
+    // One factor for all three colours, from the luminance's direction (as
+    // `raise` takes it): per colour, the normals made from depth on foliage
+    // (noise) gave red, green and blue each its own factor between 0.1 and
+    // 3, rainbow leaves (2026-11-27 sessions, trees at night).
+    float3 lum_dir = (LUMA.r * sr.xyz + LUMA.g * sg.xyz + LUMA.b * sb.xyz) / sum;
+    float lum_all = max(dot(all, LUMA), 1e-6);
+    float3 found = all * clamp(1.0 + 2.0 * dot(lum_dir, ray) / lum_all, 0.1, 3.0);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    // Indoors no brighter than one and a half times what the screen around
+    // the texel sends out (5x5 cells, a seventh of the picture's height): the
+    // estimate is a mean over the frame, which a window or the sky outside
+    // rules indoors (10 to 30 against 0.01 to 0.1 for the room), while the
+    // reflections the screen-space march finds beside these rays are of the
+    // room. Floors, tiles and eyes came out frosted white (2026-11-27, the
+    // house); at three times eyes and glass by a window still glowed. Not in
+    // the open air (a sixth of the cells or more sky): there the rays do go
+    // to the sky, and bounded by the shade around, car paint and leaves in a
+    // street's shade lost it and went black (2026-11-27 21:14).
+    int2 cc = int2(float2(p) * float2(CX, CY) / size);
+    float3 around = 0;
+    for (int y = -2; y <= 2; y++) {
+        for (int x = -2; x <= 2; x++) {
+            int2 q = clamp(cc + int2(x, y), int2(0, 0), int2(CX - 1, CY - 1));
+            around += cells[q.y * CX + q.x].rgb;
+        }
+    }
+    float near_l = dot(around, LUMA) / 25.0;
+    float outside = saturate((cells[CELLS].a - 1.0) * 6.0);
+    found *= lerp(min(1.0, near_l / max(dot(found, LUMA), 1e-6)), 1.0, outside);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float3 sky = was;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, constant);
+    float3 inside = lerp(found, was, constant);
+    // In the open air the title's own answer for a ray that finds nothing,
+    // its sky's light from the sky's cube maps, as it shows reflections
+    // without ray tracing; the estimate is for rooms, where that light is
+    // wrong. Outdoors the estimate, which knows only what is on screen, went
+    // dark looking down at ground in shade, and car paint there came out
+    // dark and blotched with the bright spots the screen-space march found
+    // (2026-11-28, the Comet by the house).
+    // No brighter than twice what the surfaces seen lately sent out: on the
+    // console most of these rays hit buildings, cars and trees, far darker
+    // than the sky's 10 to 30; given the sky whole, every glossy thing in
+    // the open shone ("too much reflection for nothing", 2026-11-28).
+    float lately_l = cells[REF].a > 0.0 ? dot(cells[REF].rgb, LUMA) : 0.0;
+    sky *= min(1.0, 2.0 * max(lately_l, dot(found, LUMA)) / max(dot(sky, LUMA), 1e-6));
+    reflected[at.xy] = lerp(inside, sky, outside);
 }
 #endif
 
@@ -457,15 +555,50 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
-    found = clamp(found, 0.2 * all, 2.5 * all);
+    // The direction's part as one factor for all three colours, from the
+    // luminance's direction: taken per colour, the normals made from depth
+    // on foliage (noise) moved red, green and blue each its own way, rainbow
+    // speckles on trees (from ScarlettPort's ambient.rs, this session).
+    float3 lum_dir = (LUMA.r * sr.xyz + LUMA.g * sg.xyz + LUMA.b * sb.xyz) / sum;
+    float lum_all = max(dot(all, LUMA), 1e-6);
+    found = all * clamp(1.0 + 1.2 * dot(lum_dir, n) / lum_all, 0.2, 2.5);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // The sky that was in view lately and is not now still lights what is
+    // under it. The estimate takes the light of what is on screen alone:
+    // turned towards the sun it had the sky's cells, and ground in shade
+    // was lit; looking down at it, only dark ground was seen, and the shade
+    // went black, the sunlit part white as the exposure rose (2026-11-28,
+    // "when the sun is not in the player's view"). A sky cell weighs about
+    // half what the surfaces around a point do in the estimate.
+    float missing = max(saturate(cells[CELLS].a - 1.0) - cells[SKY].a, 0.0);
+    // And outdoors, whatever is on screen, an open face turned away from
+    // the sky that is in view still has the half of the dome behind the
+    // camera: the estimate (light from what is on screen only) gave a sign
+    // seen against the sky a fifth of it, and backlit road signs, posts and
+    // the shaded side of trees went black (2026-11-28, overhead signs).
+    float outdoor = saturate(cells[CELLS].a - 1.0);
+    found = max(found, cells[SKY].rgb * max(0.5 * missing, 0.25 * outdoor) * level * open);
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
-    // outdoors, not the blocks of other memory.
-    float top = max(dot(found, LUMA) * most, 1e-6);
+    // outdoors, not the blocks of other memory. Up to a multiple of the
+    // estimate, or to what the surfaces seen lately sent out ([`REF`]),
+    // whichever is more.
+    float3 lately = cells[REF].a > 0.0 ? cells[REF].rgb : 0.0;
+    float top = max(max(dot(found, LUMA) * most, dot(lately, LUMA)), 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+    // Nor a colour no light around has: the probes' stale memory is
+    // saturated magenta and purple (foliage glowing pink at night, lilac in
+    // the shade by day). The leftover keeps its luminance in the estimate's
+    // colour (it is indirect light only, the sky's or that memory's); held
+    // within twice its share of each colour instead, the lilac still came
+    // through (2026-11-27 test run, palms by the house), and the
+    // per-colour `max` below mixed the two into other hues.
+    float was_l = dot(was, LUMA);
+    // (With next to nothing on screen to take it from, the colour of lately.)
+    float3 hue = found + 0.05 * lately;
+    float3 tint = hue / max(dot(hue, LUMA), 1e-6);
+    was = tint * was_l;
     float3 now = max(was, found);
     light[p] = pack(now);
     if (once > 0.0) {
@@ -486,7 +619,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
