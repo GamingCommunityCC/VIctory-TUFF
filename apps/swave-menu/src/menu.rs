@@ -31,6 +31,10 @@ enum Act {
     FrameGen,
     OpenShots,
     OpenLogs,
+    /// One of the game's own debug cheats, by number (`cheat <n>`).
+    Cheat(u8),
+    /// A cheat the game runs again every half second (`repeat <n> on|off`).
+    Repeat(u8),
     /// Needs the game's own functions (being mapped).
     Soon,
     Unload,
@@ -47,6 +51,7 @@ const fn item(label: &'static str, act: Act, description: &'static str) -> Item 
 }
 
 const SOON: &str = "Coming soon: needs the game's own functions, which are being mapped.";
+const VEH: &str = "Spawns one of the game's cheat vehicles 10 m in front of you.";
 
 struct Page {
     title: &'static str,
@@ -72,13 +77,15 @@ static PAGES: [Page; 8] = [
     Page {
         title: "SPAWN VEHICLE",
         items: &[
-            item("Sports car", Act::Soon, SOON),
-            item("Super car", Act::Soon, SOON),
-            item("SUV", Act::Soon, SOON),
-            item("Motorbike", Act::Soon, SOON),
-            item("Boat", Act::Soon, SOON),
-            item("Helicopter", Act::Soon, SOON),
-            item("Plane", Act::Soon, SOON),
+            item("Cheat vehicle 1", Act::Cheat(7), VEH),
+            item("Cheat vehicle 2", Act::Cheat(8), VEH),
+            item("Cheat vehicle 3", Act::Cheat(9), VEH),
+            item("Cheat vehicle 4", Act::Cheat(10), VEH),
+            item("Cheat vehicle 5", Act::Cheat(11), VEH),
+            item("Cheat vehicle 6", Act::Cheat(13), VEH),
+            item("Cheat vehicle 7", Act::Cheat(14), VEH),
+            item("Cheat vehicle 8", Act::Cheat(15), VEH),
+            item("Any vehicle (search)", Act::Soon, SOON),
         ],
     },
     Page {
@@ -93,10 +100,12 @@ static PAGES: [Page; 8] = [
     Page {
         title: "PLAYER",
         items: &[
-            item("God mode", Act::Soon, SOON),
-            item("Never wanted", Act::Soon, SOON),
+            item("God mode", Act::Repeat(2), "Heals you twice a second, so nothing keeps you down."),
+            item("Heal and armor", Act::Cheat(2), "Full health and armor, injuries cleaned (the game's own cheat)."),
+            item("Wanted level up", Act::Cheat(3), "One more wanted star (the game's own cheat)."),
+            item("Wanted level down", Act::Cheat(4), "One wanted star less (the game's own cheat)."),
+            item("Never wanted", Act::Repeat(4), "Drops a wanted star twice a second."),
             item("Add $1,000,000", Act::Soon, SOON),
-            item("Heal and armor", Act::Soon, SOON),
             item("Noclip", Act::Soon, SOON),
             item("Teleport to waypoint", Act::Soon, SOON),
             item("Clear worn clothes", Act::Soon, SOON),
@@ -127,8 +136,7 @@ static PAGES: [Page; 8] = [
         items: &[
             item("Time: noon", Act::Soon, SOON),
             item("Time: midnight", Act::Soon, SOON),
-            item("Weather: clear", Act::Soon, SOON),
-            item("Weather: storm", Act::Soon, SOON),
+            item("Next weather", Act::Cheat(6), "Moves to the next weather type (the game's own cheat)."),
             item("Freeze time", Act::Soon, SOON),
             item("No traffic", Act::Soon, SOON),
         ],
@@ -222,6 +230,15 @@ impl Menu {
                     Effect::None
                 }
             },
+            Act::Repeat(n) => {
+                let on = !self.state.repeat.contains(&n);
+                if on {
+                    self.state.repeat.push(n);
+                } else {
+                    self.state.repeat.retain(|&r| r != n);
+                }
+                Effect::Send(format!("repeat {n} {}", if on { "on" } else { "off" }))
+            }
             _ => Effect::None,
         }
     }
@@ -250,7 +267,7 @@ impl Menu {
             }
             Key::Left | Key::Right => {
                 let act = items[sel].act;
-                if matches!(act, Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen) {
+                if matches!(act, Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen | Act::Repeat(_)) {
                     return self.toggle(act);
                 }
             }
@@ -267,7 +284,7 @@ impl Menu {
                     self.note = Some("Screenshot saved to Pictures\\Swave Mod Menu.".into());
                     return Effect::Send("shot".into());
                 }
-                act @ (Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen) => return self.toggle(act),
+                act @ (Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen | Act::Repeat(_)) => return self.toggle(act),
                 Act::OpenShots | Act::OpenLogs => {
                     let (var, tail) = if items[sel].act == Act::OpenShots {
                         ("USERPROFILE", "Pictures\\Swave Mod Menu")
@@ -279,6 +296,14 @@ impl Menu {
                         let _ = std::fs::create_dir_all(&path);
                         let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
                     }
+                }
+                Act::Cheat(n) => {
+                    if !self.state.attached {
+                        self.note = Some("Not attached: start the game first.".into());
+                        return Effect::None;
+                    }
+                    self.note = Some("Done (in game next frame).".into());
+                    return Effect::Send(format!("cheat {n}"));
                 }
                 Act::Soon => self.note = Some(SOON.into()),
                 Act::Unload => return Effect::Quit,
@@ -297,6 +322,7 @@ impl Menu {
                 let right = match it.act {
                     Act::Open(_) => ">".to_owned(),
                     Act::Panel => on_off(self.state.panel),
+                    Act::Repeat(n) => on_off(self.state.repeat.contains(&n)),
                     Act::FpsLine => on_off(self.state.fps_line),
                     Act::Async => match self.state.async_on {
                         Some(on) => on_off(on),
@@ -309,7 +335,7 @@ impl Menu {
                     },
                     Act::OpenShots | Act::OpenLogs => String::new(),
                     Act::Soon => "SOON".to_owned(),
-                    Act::Shot | Act::Unload => String::new(),
+                    Act::Shot | Act::Unload | Act::Cheat(_) => String::new(),
                 };
                 Row { label: it.label.to_owned(), right, enabled: it.act != Act::Soon }
             })

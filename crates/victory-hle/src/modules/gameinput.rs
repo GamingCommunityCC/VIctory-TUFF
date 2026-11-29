@@ -622,12 +622,45 @@ extern "system" fn timestamp(_: This) -> u64 {
     now()
 }
 
+/// The title's local player record (a global the debug cheats read), by
+/// offset from the image start.
+const PLAYER: usize = 0x0ab5_6e38;
+/// The image size these offsets belong to (game_scarlett_master.exe).
+const IMAGE_SIZE: u32 = 0x0b06_d000;
+
+/// Runs the cheats the Swave mod menu asked for, here on the title's input
+/// thread (where its own cheat entry runs them), once a player exists.
+fn run_cheats() {
+    let Some(base) = crate::runtime::main_image() else { return };
+    let asked = victory_gpu::take_cheats();
+    if asked.is_empty() {
+        return;
+    }
+    // SAFETY: the mapped title image: its PE header, then its player global.
+    let fits = unsafe {
+        let pe = *((base + 0x3c) as *const u32) as usize;
+        *((base + pe + 0x50) as *const u32) == IMAGE_SIZE
+    };
+    // SAFETY: as above.
+    if !fits || unsafe { *((base + PLAYER) as *const usize) } == 0 {
+        tracing::warn!(count = asked.len(), "mod menu cheats dropped: not this title, or no player yet");
+        return;
+    }
+    for at in asked {
+        tracing::info!(at = format_args!("{at:#x}"), thread = ?std::thread::current().id(), "mod menu cheat");
+        // SAFETY: one of the title's own argument-less cheat handlers.
+        let handler: extern "C" fn() = unsafe { std::mem::transmute(base + at as usize) };
+        handler();
+    }
+}
+
 extern "system" fn current_reading(
     this: This,
     kind: u32,
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    run_cheats();
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {

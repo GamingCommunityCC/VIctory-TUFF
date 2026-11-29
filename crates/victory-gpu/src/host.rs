@@ -4346,7 +4346,7 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod two_queues;
-pub(crate) mod modmenu;
+pub mod modmenu;
 pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
 mod stamps;

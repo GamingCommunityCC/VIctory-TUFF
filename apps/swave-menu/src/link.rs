@@ -21,6 +21,8 @@ pub struct State {
     pub fps_line: bool,
     /// Frames shown per rendered one, `None`: frame generation cannot change in this run.
     pub frame_gen: Option<u32>,
+    /// Cheats the game runs on repeat (god mode, never wanted).
+    pub repeat: Vec<u8>,
     /// The game's answer to the last command, if it was an error.
     pub error: Option<String>,
 }
@@ -32,6 +34,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     panel: false,
     fps_line: false,
     frame_gen: None,
+    repeat: Vec::new(),
     error: None,
 });
 static QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -61,6 +64,7 @@ pub fn parse_status(line: &str, state: &mut State) -> bool {
             Some(("panel", v)) => state.panel = v == "1",
             Some(("fpsline", v)) => state.fps_line = v == "1",
             Some(("fg", v)) => state.frame_gen = v.parse().ok(),
+            Some(("repeat", v)) => state.repeat = v.split(',').filter_map(|n| n.parse().ok()).collect(),
             _ => {}
         }
     }
