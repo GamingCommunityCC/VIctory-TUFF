@@ -35,6 +35,12 @@ enum Act {
     Cheat(u8),
     /// A cheat the game runs again every half second (`repeat <n> on|off`).
     Repeat(u8),
+    /// A fixed command for the game.
+    Command(&'static str),
+    /// The clock held or let run.
+    Freeze,
+    /// Left/Right picks a weather type, Enter keeps it.
+    Weather,
     /// Needs the game's own functions (being mapped).
     Soon,
     Unload,
@@ -51,6 +57,8 @@ const fn item(label: &'static str, act: Act, description: &'static str) -> Item 
 }
 
 const SOON: &str = "Coming soon: needs the game's own functions, which are being mapped.";
+/// Weather types the game knows.
+const WEATHERS: u32 = 168;
 const VEH: &str = "Spawns one of the game's cheat vehicles 10 m in front of you.";
 
 struct Page {
@@ -104,6 +112,8 @@ static PAGES: [Page; 8] = [
             item("Heal and armor", Act::Cheat(2), "Full health and armor, injuries cleaned (the game's own cheat)."),
             item("Wanted level up", Act::Cheat(3), "One more wanted star (the game's own cheat)."),
             item("Wanted level down", Act::Cheat(4), "One wanted star less (the game's own cheat)."),
+            item("Max wanted (6 stars)", Act::Command("wanted max"), "Straight to six stars."),
+            item("Clear wanted", Act::Command("wanted clear"), "Drops every wanted star."),
             item("Never wanted", Act::Repeat(4), "Drops a wanted star twice a second."),
             item("Add $1,000,000", Act::Soon, SOON),
             item("Noclip", Act::Soon, SOON),
@@ -134,10 +144,14 @@ static PAGES: [Page; 8] = [
     Page {
         title: "WORLD",
         items: &[
-            item("Time: noon", Act::Soon, SOON),
-            item("Time: midnight", Act::Soon, SOON),
+            item("Time: morning", Act::Command("time 7 0"), "Sets the clock to 07:00."),
+            item("Time: noon", Act::Command("time 12 0"), "Sets the clock to 12:00."),
+            item("Time: evening", Act::Command("time 19 0"), "Sets the clock to 19:00."),
+            item("Time: night", Act::Command("time 0 0"), "Sets the clock to 00:00."),
+            item("Freeze time", Act::Freeze, "Holds the clock where it is."),
+            item("Weather type", Act::Weather, "Left/Right picks one of the game's 168 weather types, Enter keeps it."),
+            item("Natural weather", Act::Command("weather natural"), "Back to the game's own weather cycle."),
             item("Next weather", Act::Cheat(6), "Moves to the next weather type (the game's own cheat)."),
-            item("Freeze time", Act::Soon, SOON),
             item("No traffic", Act::Soon, SOON),
         ],
     },
@@ -174,11 +188,13 @@ pub struct Menu {
     stack: Vec<(usize, usize)>,
     state: State,
     note: Option<String>,
+    /// The weather type the picker shows.
+    weather: u32,
 }
 
 impl Menu {
     pub fn new() -> Menu {
-        Menu { stack: vec![(MAIN, 0)], state: State::default(), note: None }
+        Menu { stack: vec![(MAIN, 0)], state: State::default(), note: None, weather: 0 }
     }
 
     fn at(&self) -> (usize, usize) {
@@ -230,6 +246,10 @@ impl Menu {
                     Effect::None
                 }
             },
+            Act::Freeze => {
+                self.state.freeze = !self.state.freeze;
+                Effect::Send(format!("freeze {}", if self.state.freeze { "on" } else { "off" }))
+            }
             Act::Repeat(n) => {
                 let on = !self.state.repeat.contains(&n);
                 if on {
@@ -267,7 +287,12 @@ impl Menu {
             }
             Key::Left | Key::Right => {
                 let act = items[sel].act;
-                if matches!(act, Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen | Act::Repeat(_)) {
+                if act == Act::Weather {
+                    self.weather = if key == Key::Right { (self.weather + 1) % WEATHERS } else { (self.weather + WEATHERS - 1) % WEATHERS };
+                    self.note = None;
+                    return Effect::None;
+                }
+                if matches!(act, Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen | Act::Repeat(_) | Act::Freeze) {
                     return self.toggle(act);
                 }
             }
@@ -284,7 +309,7 @@ impl Menu {
                     self.note = Some("Screenshot saved to Pictures\\Swave Mod Menu.".into());
                     return Effect::Send("shot".into());
                 }
-                act @ (Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen | Act::Repeat(_)) => return self.toggle(act),
+                act @ (Act::Panel | Act::FpsLine | Act::Async | Act::FrameGen | Act::Repeat(_) | Act::Freeze) => return self.toggle(act),
                 Act::OpenShots | Act::OpenLogs => {
                     let (var, tail) = if items[sel].act == Act::OpenShots {
                         ("USERPROFILE", "Pictures\\Swave Mod Menu")
@@ -296,6 +321,22 @@ impl Menu {
                         let _ = std::fs::create_dir_all(&path);
                         let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
                     }
+                }
+                Act::Command(command) => {
+                    if !self.state.attached {
+                        self.note = Some("Not attached: start the game first.".into());
+                        return Effect::None;
+                    }
+                    self.note = Some("Done (in game next frame).".into());
+                    return Effect::Send(command.to_owned());
+                }
+                Act::Weather => {
+                    if !self.state.attached {
+                        self.note = Some("Not attached: start the game first.".into());
+                        return Effect::None;
+                    }
+                    self.note = Some(format!("Weather type {} kept (Natural weather undoes it).", self.weather));
+                    return Effect::Send(format!("weather {}", self.weather));
                 }
                 Act::Cheat(n) => {
                     if !self.state.attached {
@@ -323,6 +364,9 @@ impl Menu {
                     Act::Open(_) => ">".to_owned(),
                     Act::Panel => on_off(self.state.panel),
                     Act::Repeat(n) => on_off(self.state.repeat.contains(&n)),
+                    Act::Freeze => on_off(self.state.freeze),
+                    Act::Weather => format!("< {} >", self.weather),
+                    Act::Command(_) => String::new(),
                     Act::FpsLine => on_off(self.state.fps_line),
                     Act::Async => match self.state.async_on {
                         Some(on) => on_off(on),

@@ -12,7 +12,10 @@
 //! - `cheat <n>`: one of the title's own debug cheats (see [`CHEATS`]), run on
 //!   the title's input thread at its next input poll;
 //! - `repeat <n> on|off`: that cheat again every half second (god mode is
-//!   heal on repeat, never wanted is wanted-down on repeat).
+//!   heal on repeat, never wanted is wanted-down on repeat);
+//! - `wanted max|clear`: six stars, or none;
+//! - `time <h> [m]`: the clock set; `freeze on|off`: the clock held or not;
+//! - `weather <0-167>|natural`: one weather type kept, or the natural cycle.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -44,8 +47,37 @@ pub const CHEATS: [(u8, u32, &str); 13] = [
     (15, 0x0301_3470, "vehicle 9"),
 ];
 
-/// Cheats asked for and not run yet (handler offsets).
-static ASKED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// The title's clock setter `(hours, minutes, seconds)` (what loading a save
+/// calls), by offset from the image start.
+pub const SET_CLOCK: u32 = 0x01ab_9b20;
+/// The title's "weather now and kept" `(type, flags)`.
+pub const SET_WEATHER: u32 = 0x0237_1e60;
+/// Weather types the title knows (its own bound for [`SET_WEATHER`]).
+pub const WEATHER_TYPES: u32 = 168;
+/// The kept weather (-1: the natural cycle) and the forced one (-1: none).
+pub const WEATHER_KEPT: u32 = 0x0ab4_61cc;
+pub const WEATHER_FORCED: u32 = 0x0ab4_6418;
+
+/// What the title's input thread does for the menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Job {
+    /// The title function at this offset, with up to three integer arguments.
+    Call(u32, [u64; 3]),
+    /// A 32-bit value written at this offset.
+    Write(u32, u32),
+    /// The clock held where it is now (`true`) or let run.
+    Freeze(bool),
+}
+
+/// Jobs asked for and not run yet.
+static ASKED: std::sync::Mutex<Vec<Job>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the clock is held (as asked; the input thread does the holding).
+static FROZEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn ask(jobs: &[Job]) {
+    ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(jobs);
+}
 
 /// Cheats on repeat, with when each last ran.
 static REPEATING: std::sync::Mutex<Vec<(u32, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
@@ -55,13 +87,13 @@ const EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The cheats asked for since the last call, and those on repeat that are
 /// due: the title's input poll runs them on its own thread.
-pub fn take_cheats() -> Vec<u32> {
+pub fn take_jobs() -> Vec<Job> {
     let mut out = std::mem::take(&mut *ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     let now = std::time::Instant::now();
     for (at, last) in REPEATING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut() {
         if now.duration_since(*last) >= EVERY {
             *last = now;
-            out.push(*at);
+            out.push(Job::Call(*at, [0; 3]));
         }
     }
     out
@@ -139,7 +171,7 @@ pub(crate) fn answer(line: &str) -> String {
             let fg = if crate::streamline::framegen_live() { crate::streamline::shown_per_frame().to_string() } else { "none".to_owned() };
             let rep: Vec<String> = repeating().iter().map(u8::to_string).collect();
             let rep = if rep.is_empty() { "none".to_owned() } else { rep.join(",") };
-            format!("ok fps={fps:.1} async={compute} panel={} fpsline={} fg={fg} repeat={rep}", u8::from(panel), u8::from(line))
+            format!("ok fps={fps:.1} async={compute} panel={} fpsline={} fg={fg} repeat={rep} freeze={}", u8::from(panel), u8::from(line), u8::from(FROZEN.load(Ordering::Relaxed)))
         }
         (Some("set"), Some(var), value) => {
             const LIVE: [&str; 3] = ["VICTORY_FPS_LINE", "VICTORY_PANEL", "VICTORY_MENU_FRAMEGEN"];
@@ -162,10 +194,43 @@ pub(crate) fn answer(line: &str) -> String {
         }
         (Some("cheat"), Some(n), _) => match CHEATS.iter().find(|c| n.parse() == Ok(c.0)) {
             Some(&(_, at, what)) => {
-                ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(at);
+                ask(&[Job::Call(at, [0; 3])]);
                 format!("ok {what}")
             }
             None => format!("err no cheat {n}"),
+        },
+        (Some("wanted"), Some(to @ ("max" | "clear")), _) => {
+            // The cheats move one star at a time, within the title's 0-6.
+            let at = if to == "max" { 0x0301_1bc0 } else { 0x0301_1c00 };
+            ask(&[Job::Call(at, [0; 3]); 6]);
+            format!("ok wanted {to}")
+        }
+        (Some("time"), Some(h), m) => match (h.parse::<u64>(), m.unwrap_or("0").parse::<u64>()) {
+            (Ok(h), Ok(m)) if h < 24 && m < 60 => {
+                ask(&[Job::Call(SET_CLOCK, [h, m, 0])]);
+                if FROZEN.load(Ordering::Relaxed) {
+                    // Held at the new time from now on.
+                    ask(&[Job::Freeze(true)]);
+                }
+                format!("ok time {h:02}:{m:02}")
+            }
+            _ => "err time <0-23> [0-59]".to_owned(),
+        },
+        (Some("freeze"), Some(on @ ("on" | "off")), _) => {
+            FROZEN.store(on == "on", Ordering::Relaxed);
+            ask(&[Job::Freeze(on == "on")]);
+            format!("ok freeze {on}")
+        }
+        (Some("weather"), Some("natural"), _) => {
+            ask(&[Job::Write(WEATHER_KEPT, u32::MAX), Job::Write(WEATHER_FORCED, u32::MAX)]);
+            "ok weather natural".to_owned()
+        }
+        (Some("weather"), Some(n), _) => match n.parse::<u32>() {
+            Ok(n) if n < WEATHER_TYPES => {
+                ask(&[Job::Call(SET_WEATHER, [u64::from(n), 0, 0])]);
+                format!("ok weather {n}")
+            }
+            _ => format!("err weather natural|<0-{}>", WEATHER_TYPES - 1),
         },
         (Some("repeat"), Some(n), Some(on @ ("on" | "off"))) => match CHEATS.iter().find(|c| n.parse() == Ok(c.0)) {
             Some(&(_, at, what)) => {
@@ -185,7 +250,7 @@ pub(crate) fn answer(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::answer;
+    use super::*;
 
     #[test]
     fn commands_are_answered() {
@@ -195,11 +260,23 @@ mod tests {
         assert!(answer("fly").starts_with("err unknown"));
         assert!(answer("cheat 5").starts_with("err"));
         assert_eq!(answer("cheat 2"), "ok heal, armor, clean");
-        assert_eq!(super::take_cheats(), vec![0x0301_19e0]);
+        assert_eq!(take_jobs(), vec![Job::Call(0x0301_19e0, [0; 3])]);
         assert!(answer("repeat 4 on").starts_with("ok"));
-        assert!(answer("status").ends_with("repeat=4"));
-        assert_eq!(super::take_cheats(), vec![0x0301_1c00]);
-        assert!(super::take_cheats().is_empty());
+        assert!(answer("status").contains("repeat=4"));
+        assert_eq!(take_jobs(), vec![Job::Call(0x0301_1c00, [0; 3])]);
+        assert!(take_jobs().is_empty());
         assert!(answer("repeat 4 off").starts_with("ok"));
+        assert_eq!(answer("time 7 30"), "ok time 07:30");
+        assert_eq!(take_jobs(), vec![Job::Call(SET_CLOCK, [7, 30, 0])]);
+        assert!(answer("time 24").starts_with("err"));
+        assert_eq!(answer("weather 48"), "ok weather 48");
+        assert!(answer("weather 168").starts_with("err"));
+        answer("weather natural");
+        answer("wanted max");
+        assert_eq!(take_jobs().len(), 1 + 2 + 6);
+        assert!(answer("freeze on").starts_with("ok"));
+        assert!(answer("status").ends_with("freeze=1"));
+        assert_eq!(take_jobs(), vec![Job::Freeze(true)]);
+        answer("freeze off");
     }
 }

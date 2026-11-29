@@ -113,7 +113,7 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::modmenu::{CHEATS, take_cheats};
+pub use host::modmenu::{CHEATS, Job, SET_CLOCK, take_jobs};
 pub use host::on_failure;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and

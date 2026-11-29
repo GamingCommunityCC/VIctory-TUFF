@@ -628,12 +628,28 @@ const PLAYER: usize = 0x0ab5_6e38;
 /// The image size these offsets belong to (game_scarlett_master.exe).
 const IMAGE_SIZE: u32 = 0x0b06_d000;
 
-/// Runs the cheats the Swave mod menu asked for, here on the title's input
-/// thread (where its own cheat entry runs them), once a player exists.
+/// The title's clock (hours, minutes, seconds), by offset from the image start.
+const CLOCK: usize = 0x0ab5_cdd0;
+
+/// The clock held by the menu's freeze, and when it was last put back.
+static HELD: Mutex<Option<([u32; 3], Instant)>> = Mutex::new(None);
+
+/// Does what the Swave mod menu asked for, here on the title's input thread
+/// (where its own cheat entry runs), once a player exists.
 fn run_cheats() {
+    use victory_gpu::Job;
     let Some(base) = crate::runtime::main_image() else { return };
-    let asked = victory_gpu::take_cheats();
-    if asked.is_empty() {
+    let mut jobs = victory_gpu::take_jobs();
+    {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, last)) = held.as_mut()
+            && last.elapsed() >= Duration::from_millis(500)
+        {
+            *last = Instant::now();
+            jobs.push(Job::Call(victory_gpu::SET_CLOCK, at.map(u64::from)));
+        }
+    }
+    if jobs.is_empty() {
         return;
     }
     // SAFETY: the mapped title image: its PE header, then its player global.
@@ -643,14 +659,26 @@ fn run_cheats() {
     };
     // SAFETY: as above.
     if !fits || unsafe { *((base + PLAYER) as *const usize) } == 0 {
-        tracing::warn!(count = asked.len(), "mod menu cheats dropped: not this title, or no player yet");
+        tracing::warn!(count = jobs.len(), "mod menu jobs dropped: not this title, or no player yet");
         return;
     }
-    for at in asked {
-        tracing::info!(at = format_args!("{at:#x}"), thread = ?std::thread::current().id(), "mod menu cheat");
-        // SAFETY: one of the title's own argument-less cheat handlers.
-        let handler: extern "C" fn() = unsafe { std::mem::transmute(base + at as usize) };
-        handler();
+    for job in jobs {
+        tracing::info!(?job, thread = ?std::thread::current().id(), "mod menu job");
+        match job {
+            Job::Call(at, [a, b, c]) => {
+                // SAFETY: one of the title's own handlers (cheats, clock, weather),
+                // each taking at most three integer arguments.
+                let f: extern "C" fn(u64, u64, u64) = unsafe { std::mem::transmute(base + at as usize) };
+                f(a, b, c);
+            }
+            // SAFETY: a title global the menu knows (weather state).
+            Job::Write(at, value) => unsafe { *((base + at as usize) as *mut u32) = value },
+            Job::Freeze(on) => {
+                // SAFETY: the title's clock, three integers.
+                let now = unsafe { *((base + CLOCK) as *const [u32; 3]) };
+                *HELD.lock().unwrap_or_else(PoisonError::into_inner) = on.then(|| (now, Instant::now()));
+            }
+        }
     }
 }
 
