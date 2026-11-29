@@ -259,6 +259,11 @@ pub(crate) fn answer(line: &str) -> String {
             ask(&[Job::Possess]);
             "ok possess".to_owned()
         }
+        // Off until people spawn through the title's population spawner: the
+        // generic spawner (kind 0xa) builds no person and crashes the title.
+        (Some("become"), Some(who), _) if std::env::var_os("VICTORY_MENU_BECOME").is_none() => {
+            format!("err become {who}: not ready yet")
+        }
         (Some("become"), Some(who), _) => match PEOPLE.iter().find(|p| p.0 == who) {
             Some(&(name, hash)) => {
                 ask(&[Job::Become(hash)]);
