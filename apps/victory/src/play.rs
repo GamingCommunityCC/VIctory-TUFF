@@ -30,7 +30,6 @@ const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
-    ("VICTORY_ASYNC_QUEUE", "1"),
     ("VICTORY_JOIN_PARTS", "8"),
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
@@ -232,6 +231,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     if o.perf {
         set("VICTORY_PERF_MODE", "1");
+        set("VICTORY_ASYNC_QUEUE", "1");
     }
     if let Some(target) = o.adaptive_fps {
         set("VICTORY_ADAPTIVE_FPS", &target.to_string());

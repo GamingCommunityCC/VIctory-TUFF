@@ -5929,8 +5929,29 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        // Let `victory-late-wait` reset and recycle landed lists off the
+        // critical submitting path (`VICTORY_ASYNC_LAND=0` runs inline).
+        static ASYNC_LAND: OnceLock<bool> = OnceLock::new();
+        let async_land = *ASYNC_LAND.get_or_init(|| {
+            std::env::var_os("VICTORY_ASYNC_LAND").is_none_or(|v| v != "0")
+        });
+        let backlog = if async_land {
+            let mut l = line();
+            if l.landed.len() > bury_lag() as usize && l.landed.len() < 128 {
+                l.poke = true;
+                drop(l);
+                LINE_MOVED.notify_one();
+                false
+            } else {
+                l.landed.len() >= 128
+            }
+        } else {
+            true
+        };
+        if backlog {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
