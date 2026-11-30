@@ -133,6 +133,12 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+
+/// Live framerate in tenths of FPS (e.g. `300` = `30.0 fps`), updated once a second.
+#[cfg(windows)]
+pub fn live_fps_tenths() -> u32 {
+    host::METER_FPS_TENTHS.load(std::sync::atomic::Ordering::Relaxed)
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

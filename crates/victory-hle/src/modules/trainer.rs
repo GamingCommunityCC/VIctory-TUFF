@@ -1328,6 +1328,7 @@ pub fn tick(base: usize) {
 
     if st.last_snapshot.elapsed() >= std::time::Duration::from_millis(750) {
         st.last_snapshot = Instant::now();
+        super::optimizer::tick(base, has_feat(bits, Feature::NoNpcs));
         if st.cached_vehicles.is_empty() {
             st.cached_vehicles = enumerate_models(base);
         }

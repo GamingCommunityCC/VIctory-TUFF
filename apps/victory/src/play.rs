@@ -30,6 +30,7 @@ const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
+    ("VICTORY_ASYNC_QUEUE", "1"),
     ("VICTORY_JOIN_PARTS", "8"),
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
@@ -102,6 +103,12 @@ pub(crate) struct Play {
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
+    /// Performance mode: 1080p internal render, DLSS balanced, Ghidra RT-gate/LOD patches, and adaptive FPS governor.
+    #[arg(long)]
+    perf: bool,
+    /// Target FPS for the adaptive density & quality governor (e.g. `--adaptive-fps 45`; 0 disables).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=240))]
+    adaptive_fps: Option<u32>,
     /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
     /// upscaled by the title; 4k: the stock 3840x2160 output.
     #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
@@ -166,8 +173,10 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
-    let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
-    let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
+    let default_res = if o.perf && o.res == "1440" { "1080to1440" } else { o.res.as_str() };
+    let default_dlss = if o.perf && o.dlss == "quality" { "balanced" } else { o.dlss.as_str() };
+    let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(default_res);
+    let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(default_dlss);
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
     if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
@@ -221,6 +230,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
+    if o.perf {
+        set("VICTORY_PERF_MODE", "1");
+    }
+    if let Some(target) = o.adaptive_fps {
+        set("VICTORY_ADAPTIVE_FPS", &target.to_string());
+    }
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
             s.remove(k);

@@ -9456,15 +9456,24 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // Filter out spans whose shadow copy already knows nothing changed
+        // before `ask_ahead` and `wide_each`, avoiding waking worker threads
+        // and bouncing `FLUSHES[2]` thousands of times on no-op spans
+        // (`VICTORY_FILTER_REFRESH_FIRST=0` keeps the old FEW=256 threshold).
+        static FILTER_FIRST: OnceLock<bool> = OnceLock::new();
+        let filter_first = *FILTER_FIRST.get_or_init(|| {
+            std::env::var_os("VICTORY_FILTER_REFRESH_FIRST").is_none_or(|v| v != "0")
+        });
         const FEW: usize = 256;
         let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
+        let many = !filter_first && spans.len() > FEW;
+        if filter_first || !many {
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            let skipped = (all - spans.len()) as u64;
+            if skipped != 0 {
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
         }
         let ahead = spans.len() > 1;
         if ahead {

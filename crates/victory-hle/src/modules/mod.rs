@@ -28,6 +28,8 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
+mod optimizer;
 pub mod rpcrt4;
 #[cfg(windows)]
 pub mod speech;
