@@ -22,9 +22,10 @@ const MODEL_HASH_BUCKETS: usize = 0x076d_5cd8;
 const GET_MODEL_INFO: usize = 0x04e9_29d0;
 const SPAWN_VEHICLE: usize = 0x0301_1d30;
 const FIX_VEHICLE: usize = 0x01d1_b1c0;
+const FIX_VEHICLE_WHEELS: usize = 0x03d2_e580;
+const RESET_VEHICLE_DEFORMATION: usize = 0x04aa_4b50;
 const DELETE_ENTITY_ASYNC: usize = 0x009e_a7e0;
 const SET_VEH_ENGINE: usize = 0x04aa_2230;
-const SET_VEH_FWD_SPEED: usize = 0x0388_a330;
 
 const COMP_DMG: usize = 0x04e7_26b0;
 const COMP_12: usize = 0x04e5_9150;
@@ -37,8 +38,11 @@ const COMP_VEH_INVINC: usize = 0x04db_6340;
 const COMP_VEH_POWER: usize = 0x0505_72a0;
 
 const SET_PED_INFINITE_AMMO_CLIP: usize = 0x04be_0610;
-const GIVE_WEAPON_TO_PED: usize = 0x04be_e580;
-const SET_PED_CAN_RAGDOLL: usize = 0x0451_0230;
+const GIVE_WEAPON_TO_PED: usize = 0x04be_0680;
+const SET_PED_CAN_RAGDOLL: usize = 0x04be_32c0;
+const CLEAR_PED_PROOFS: usize = 0x04be_4460;
+const WRITE_PROOF_SLOT: usize = 0x0062_fb00;
+const PROOF_MASK_INIT: usize = 0x0062_fc50;
 const SET_WEAPON_MGR_FLAG: usize = 0x00a7_c530;
 const CUR_STORY_ID: usize = 0x05cd_08e0;
 
@@ -242,17 +246,61 @@ fn entity_pos(ent: usize) -> Option<[f32; 3]> {
     Some([sx as f32 * 32.0 + lx, sy as f32 * 32.0 + ly, lz])
 }
 
-fn set_entity_pos(ent: usize, pos: [f32; 3]) {
+fn write_sector_pos(base_ptr: usize, lx: f32, ly: f32, lz: f32, sx: i16, sy: i16) {
+    poke(base_ptr, lx);
+    poke(base_ptr + 4, ly);
+    poke(base_ptr + 8, lz);
+    poke(base_ptr + 12, sx);
+    poke(base_ptr + 14, sy);
+}
+
+fn entity_collider(ent: usize) -> Option<usize> {
+    let ph_inst = peek::<usize>(ent + 0x38).filter(|&p| p > 0x10000)?;
+    peek::<usize>(ph_inst + 0x28).filter(|&p| p > 0x10000)
+}
+
+fn set_entity_pos_sync(ent: usize, pos: [f32; 3], zero_vel: bool) {
     let sx = (pos[0] / 32.0).round().clamp(-32767.0, 32767.0) as i16;
     let sy = (pos[1] / 32.0).round().clamp(-32767.0, 32767.0) as i16;
     let lx = pos[0] - sx as f32 * 32.0;
     let ly = pos[1] - sy as f32 * 32.0;
     let lz = pos[2];
-    poke(ent + 0x70, lx);
-    poke(ent + 0x74, ly);
-    poke(ent + 0x78, lz);
-    poke(ent + 0x7c, sx);
-    poke(ent + 0x7e, sy);
+    write_sector_pos(ent + 0x70, lx, ly, lz, sx, sy);
+    if let Some(ph_inst) = peek::<usize>(ent + 0x38).filter(|&p| p > 0x10000) {
+        write_sector_pos(ph_inst + 0x80, lx, ly, lz, sx, sy);
+        if let Some(col) = peek::<usize>(ph_inst + 0x28).filter(|&p| p > 0x10000) {
+            write_sector_pos(col + 0x30, lx, ly, lz, sx, sy);
+            write_sector_pos(col + 0x70, lx, ly, lz, sx, sy);
+            if zero_vel {
+                poke(col + 0x80, [0.0f32; 4]);
+                poke(col + 0x90, [0.0f32; 4]);
+            }
+        }
+    }
+}
+
+fn set_entity_pos(ent: usize, pos: [f32; 3]) {
+    set_entity_pos_sync(ent, pos, true);
+}
+
+fn set_entity_rot_sync(ent: usize, right: [f32; 4], fwd: [f32; 4], up: [f32; 4]) {
+    poke(ent + 0x40, right);
+    poke(ent + 0x50, fwd);
+    poke(ent + 0x60, up);
+    if let Some(ph_inst) = peek::<usize>(ent + 0x38).filter(|&p| p > 0x10000) {
+        poke(ph_inst + 0x50, right);
+        poke(ph_inst + 0x60, fwd);
+        poke(ph_inst + 0x70, up);
+        if let Some(col) = peek::<usize>(ph_inst + 0x28).filter(|&p| p > 0x10000) {
+            poke(col, right);
+            poke(col + 0x10, fwd);
+            poke(col + 0x20, up);
+            poke(col + 0x40, right);
+            poke(col + 0x50, fwd);
+            poke(col + 0x60, up);
+            poke(col + 0x90, [0.0f32; 4]);
+        }
+    }
 }
 
 fn wardrobe_has_tag(lookup: extern "C" fn(u8, u32) -> usize, mut item_id: u32, tag_key: u32, tag_val: u32) -> bool {
@@ -737,11 +785,15 @@ fn teleport_waypoint(base: usize) {
 fn repair_vehicle(base: usize) {
     let Some(veh) = cur_veh(base) else { return };
     let Some(h) = ped_handle(veh) else { return };
-    // SAFETY: verified FIX_VEHICLE & COMP_VEH_DIRT on active build.
+    // SAFETY: verified FIX_VEHICLE, FIX_VEHICLE_WHEELS, RESET_VEHICLE_DEFORMATION, COMP_VEH_DIRT.
     unsafe {
         let fix: extern "C" fn(usize) = std::mem::transmute(base + FIX_VEHICLE);
+        let fix_wheels: extern "C" fn(usize) = std::mem::transmute(base + FIX_VEHICLE_WHEELS);
+        let reset_def: extern "C" fn(usize) = std::mem::transmute(base + RESET_VEHICLE_DEFORMATION);
         let dirt_comp: extern "C" fn(u32) -> usize = std::mem::transmute(base + COMP_VEH_DIRT);
         fix(veh);
+        fix_wheels(veh);
+        reset_def(veh);
         let c = dirt_comp(h);
         if c > 0x10000 {
             poke(c + 0x230, [0.0f32; 4]);
@@ -757,22 +809,26 @@ fn flip_vehicle(base: usize) {
         let len = (fx * fx + fy * fy).sqrt().max(1e-4);
         let (nx, ny) = (fx / len, fy / len);
         // Right = (ny, -nx, 0), Forward = (nx, ny, 0), Up = (0, 0, 1).
-        poke(veh + 0x40, [ny, -nx, 0.0f32, 0.0]);
-        poke(veh + 0x50, [nx, ny, 0.0f32, 0.0]);
-        poke(veh + 0x60, [0.0f32, 0.0, 1.0, 0.0]);
+        set_entity_rot_sync(
+            veh,
+            [ny, -nx, 0.0f32, 0.0],
+            [nx, ny, 0.0f32, 0.0],
+            [0.0f32, 0.0, 1.0, 0.0],
+        );
         pos[2] += 0.6;
         set_entity_pos(veh, pos);
     }
 }
 
-fn boost_vehicle(base: usize) {
-    let Some(veh) = cur_veh(base) else { return };
-    let Some(h) = ped_handle(veh) else { return };
-    // SAFETY: verified SET_VEH_FWD_SPEED on active build.
-    unsafe {
-        let set_spd: extern "C" fn(u32, f32) = std::mem::transmute(base + SET_VEH_FWD_SPEED);
-        set_spd(h, 60.0);
-    }
+fn boost_vehicle(_base: usize) {
+    let Some(veh) = cur_veh(_base) else { return };
+    let Some(col) = entity_collider(veh) else { return };
+    let fx = peek::<f32>(veh + 0x50).unwrap_or(0.0);
+    let fy = peek::<f32>(veh + 0x54).unwrap_or(1.0);
+    let fz = peek::<f32>(veh + 0x58).unwrap_or(0.0);
+    let len = (fx * fx + fy * fy + fz * fz).sqrt().max(1e-4);
+    let speed = 55.0f32;
+    poke(col + 0x80, [fx / len * speed, fy / len * speed, fz / len * speed, 0.0f32]);
 }
 
 fn clear_area(base: usize) {
@@ -866,10 +922,10 @@ fn apply_noclip(base: usize, ped: usize, dt: f32, st: &mut TrainerState) {
         set_entity_pos(ped, next);
     }
     // Suppress ragdoll while floating in noclip.
-    // SAFETY: verified SET_PED_CAN_RAGDOLL.
+    // SAFETY: verified SET_PED_CAN_RAGDOLL (2 args: ped, can_ragdoll).
     unsafe {
-        let set_rag: extern "C" fn(usize, u32, u32) = std::mem::transmute(base + SET_PED_CAN_RAGDOLL);
-        set_rag(ped, 0, 0);
+        let set_rag: extern "C" fn(usize, u32) = std::mem::transmute(base + SET_PED_CAN_RAGDOLL);
+        set_rag(ped, 0);
     }
 }
 
@@ -1035,8 +1091,24 @@ fn apply_immediate_toggle(base: usize, feat: Feature, on: bool) {
                 }
             }
             Feature::NoRagdoll => {
-                let rag: extern "C" fn(usize, u32, u32) = std::mem::transmute(base + SET_PED_CAN_RAGDOLL);
-                rag(ped, u32::from(!on), 0);
+                let rag: extern "C" fn(usize, u32) = std::mem::transmute(base + SET_PED_CAN_RAGDOLL);
+                rag(ped, u32::from(!on));
+            }
+            Feature::Bulletproof
+            | Feature::Fireproof
+            | Feature::ExplosionProof
+            | Feature::NoFallDamage => {
+                if !on {
+                    let bits = STATE.lock().unwrap_or_else(PoisonError::into_inner).features;
+                    if !has_feat(bits, Feature::Bulletproof)
+                        && !has_feat(bits, Feature::Fireproof)
+                        && !has_feat(bits, Feature::ExplosionProof)
+                        && !has_feat(bits, Feature::NoFallDamage)
+                    {
+                        let clr: extern "C" fn(usize) = std::mem::transmute(base + CLEAR_PED_PROOFS);
+                        clr(ped);
+                    }
+                }
             }
             Feature::VehicleEngine => {
                 if let Some(v) = cur_veh(base) {
@@ -1135,15 +1207,20 @@ pub fn tick(base: usize) {
                 let c21: extern "C" fn(u32) -> usize = std::mem::transmute(base + COMP_21);
                 let c = c21(h);
                 if c > 0x10000 {
-                    let mut mask = peek::<u32>(c + 0x24).unwrap_or(0);
+                    if let Some(f) = peek::<u8>(c + 0x10) {
+                        poke(c + 0x10, f | 1);
+                    }
+                    let mut mask = 0u32;
                     if has_feat(bits, Feature::Bulletproof) { mask |= 0x0000_0001; }
                     if has_feat(bits, Feature::Fireproof) { mask |= 0x0000_0008; }
                     if has_feat(bits, Feature::ExplosionProof) { mask |= 0x0000_0040; }
                     if has_feat(bits, Feature::NoFallDamage) { mask |= 0x0000_0200; }
-                    poke(c + 0x24, mask);
-                    if let Some(f) = peek::<u8>(c + 0x10) {
-                        poke(c + 0x10, f | 1);
-                    }
+                    let mut buf = [0u8; 0x38];
+                    std::ptr::copy_nonoverlapping((c + 0x26c) as *const u8, buf.as_mut_ptr(), 0x34);
+                    let init_mask: extern "C" fn(*mut u8, u32, u8) = std::mem::transmute(base + PROOF_MASK_INIT);
+                    let write_slot: extern "C" fn(usize, u32, u32, *mut u8) = std::mem::transmute(base + WRITE_PROOF_SLOT);
+                    init_mask(buf.as_mut_ptr(), mask, 0);
+                    write_slot(c, 1, 5, buf.as_mut_ptr());
                 }
             }
         }
@@ -1181,8 +1258,8 @@ pub fn tick(base: usize) {
         }
         if has_feat(bits, Feature::NoRagdoll) {
             unsafe {
-                let rag: extern "C" fn(usize, u32, u32) = std::mem::transmute(base + SET_PED_CAN_RAGDOLL);
-                rag(ped, 0, 0);
+                let rag: extern "C" fn(usize, u32) = std::mem::transmute(base + SET_PED_CAN_RAGDOLL);
+                rag(ped, 0);
             }
         }
         if has_feat(bits, Feature::Noclip) {
