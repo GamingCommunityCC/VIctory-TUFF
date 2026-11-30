@@ -441,6 +441,8 @@ mod tests {
         Play {
             exe: None,
             series_s: false,
+            perf: false,
+            adaptive_fps: None,
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
             framegen: None,
