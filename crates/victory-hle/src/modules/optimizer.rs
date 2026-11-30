@@ -141,8 +141,8 @@ fn apply_code_patch(base: usize) {
     }
 }
 
-/// Runs periodically (~every 500 ms) from `trainer::tick` with negligible overhead.
-pub(crate) fn tick(base: usize, no_npcs: bool) {
+/// Runs periodically (~every 500 ms) from `gameinput::run_optimizer` with negligible overhead.
+pub(crate) fn tick(base: usize) {
     let cfg = config();
     if !cfg.perf_mode && !cfg.rt_gate_cut && !cfg.code_patches && cfg.target_fps == 0 {
         return;
@@ -211,18 +211,16 @@ pub(crate) fn tick(base: usize, no_npcs: bool) {
                     "victory-hle optimizer: adjusted adaptive simulation/LOD tier"
                 );
             }
-            if !no_npcs {
-                let f = density as f32 / 1000.0;
-                for off in DENSITY_FLOATS {
-                    poke(base + off, f);
-                }
+            let f = density as f32 / 1000.0;
+            for off in DENSITY_FLOATS {
+                poke(base + off, f);
             }
-        } else if cfg.perf_mode && !no_npcs {
+        } else if cfg.perf_mode {
             for off in DENSITY_FLOATS {
                 poke(base + off, 0.45f32);
             }
         }
-    } else if cfg.perf_mode && !no_npcs {
+    } else if cfg.perf_mode {
         for off in DENSITY_FLOATS {
             poke(base + off, 0.45f32);
         }

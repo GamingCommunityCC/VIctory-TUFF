@@ -622,14 +622,10 @@ extern "system" fn timestamp(_: This) -> u64 {
     now()
 }
 
-/// The title's local player record (a global the debug cheats read), by
-/// offset from the image start.
+/// The title's local player record (a global indicating a live session).
 const PLAYER: usize = 0x0ab5_6e38;
 /// The image size these offsets belong to (game_scarlett_master.exe).
 const IMAGE_SIZE: u32 = 0x0b06_d000;
-
-/// The title's clock (hours, minutes, seconds), by offset from the image start.
-const CLOCK: usize = 0x0ab5_cdd0;
 
 /// Whether the mapped title is the one these offsets belong to.
 fn fits_title(base: usize) -> bool {
@@ -639,13 +635,6 @@ fn fits_title(base: usize) -> bool {
         && peek::<u32>(pe + 8) == Some(1_794_606_036)
         && peek::<u32>(pe + 0x50) == Some(IMAGE_SIZE)
 }
-
-/// Where the player's cash lives: an image offset, then offsets to add after
-/// each pointer read (found by SwaveDump; both stay right across restarts).
-const MONEY: [&[usize]; 2] = [&[0x07ed_55e8, 0x3f8], &[0x07bd_56e0, 0x110, 0xb8]];
-
-/// Cash the menu keeps from dropping, and when it last looked.
-static MONEY_KEPT: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
 
 /// A read of our own memory that fails instead of faulting.
 fn peek<T: Copy + Default>(at: usize) -> Option<T> {
@@ -660,203 +649,15 @@ fn peek<T: Copy + Default>(at: usize) -> Option<T> {
     (ok != 0 && got == size_of::<T>()).then_some(out)
 }
 
-/// A write to our own memory that fails instead of faulting.
-fn poke(at: usize, value: i32) {
-    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // SAFETY: the OS checks the destination.
-    unsafe {
-        WriteProcessMemory(GetCurrentProcess(), at as _, (&raw const value).cast(), 4, std::ptr::null_mut());
-    }
-}
-
-/// The cash cells this run and what each holds (plausible amounts only).
-fn money(base: usize) -> Vec<(usize, i32)> {
-    MONEY
-        .iter()
-        .filter_map(|chain| {
-            let mut at = base + chain[0];
-            for step in &chain[1..] {
-                at = peek::<usize>(at).filter(|&p| p > 0x10000)? + step;
-            }
-            peek::<i32>(at).filter(|v| (0..=1_000_000_000).contains(v)).map(|v| (at, v))
-        })
-        .collect()
-}
-
-/// Keeps cash from dropping: a purchase is paid back at once, earnings raise
-/// what is kept.
-fn keep_money(base: usize) {
-    let mut kept = MONEY_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some((amount, last)) = kept.as_mut() else { return };
-    if last.elapsed() < Duration::from_millis(100) {
-        return;
-    }
-    *last = Instant::now();
-    let cells = money(base);
-    if let Some(top) = cells.iter().map(|c| c.1).max() {
-        *amount = (*amount).max(top);
-    }
-    for (at, value) in cells {
-        if value < *amount {
-            poke(at, *amount);
-        }
-    }
-}
-
-/// Request a stock story switch without constructing a script callback. The
-/// game prepares an inactive profile and completes the swap in its update.
-pub(super) fn request_story_switch(base: usize, id: u32) {
-    const MODE_OBJECT: usize = 0x0aae_3b70;
-    const STORY_MODE: u32 = 0x5b5e_effe;
-    const CONTEXT_ROOT: usize = 0x0a94_b7a8;
-    const PROFILE_LOOKUP: usize = 0x04fc_d1c0;
-    const SCRIPT_LOCK: usize = 0x0aad_44e0;
-    const LOCK: usize = 0x0000_4b40;
-    const UNLOCK: usize = 0x04d9_dab0;
-    const REQUEST: usize = 0x0284_aa10;
-    const CURRENT_STORY_ID: usize = 0x05cd_08e0;
-
-    let Some(mode) = peek::<usize>(base + MODE_OBJECT).filter(|p| *p > 0x10000) else { return };
-    if peek::<u32>(mode + 0x40) != Some(STORY_MODE) || peek::<u32>(mode + 0x48) != Some(STORY_MODE) {
-        tracing::warn!(id, "mod menu: switch requires an active story session");
-        return;
-    }
-    let Some(root) = peek::<usize>(base + CONTEXT_ROOT).filter(|p| *p > 0x10000) else { return };
-    let context = root + 0x158;
-    // SAFETY: these entry points are for the verified title build. Use
-    // the lock taken by the game's own script wrapper before requesting
-    // the change. The null callback has an explicit branch in REQUEST.
-    unsafe {
-        let lock: extern "C" fn(usize) = std::mem::transmute(base + LOCK);
-        let unlock: extern "C" fn(usize) = std::mem::transmute(base + UNLOCK);
-        let current: extern "C" fn() -> u32 = std::mem::transmute(base + CURRENT_STORY_ID);
-        let lookup: extern "C" fn(u32) -> usize = std::mem::transmute(base + PROFILE_LOOKUP);
-        let request: extern "C" fn(usize, u32, u32, u32, u8, usize) = std::mem::transmute(base + REQUEST);
-        lock(base + SCRIPT_LOCK);
-        let before = current();
-        let pending = peek::<u32>(context + 0x10);
-        if before == id {
-            tracing::info!(id, "mod menu: already controlling the requested protagonist");
-        } else if pending != Some(0) {
-            tracing::warn!(id, ?pending, "mod menu: a story switch is already pending");
-        } else {
-            let entry = lookup(id);
-            if entry < 0x10000 || peek::<usize>(entry + 0x180).is_none_or(|p| p <= 0x10000) {
-                tracing::warn!(id, "mod menu: that story profile is unavailable in this scene");
-            } else {
-                request(context, id, 0, 0, 0, 0);
-                let after = current();
-                let pending = peek::<u32>(context + 0x10);
-                tracing::info!(id, before, after, ?pending, "mod menu: story switch request returned");
-            }
-        }
-        unlock(base + SCRIPT_LOCK);
-    }
-}
-
-/// The clock held by the menu's freeze, and when it was last put back.
-static HELD: Mutex<Option<([u32; 3], Instant)>> = Mutex::new(None);
-
-/// Returns the latest merged gamepad snapshot without blocking (`buttons, left_x, left_y`).
-#[derive(Clone, Copy, Default)]
-pub(super) struct PadSnapshot {
-    pub buttons: u32,
-    pub left_x: f32,
-    pub left_y: f32,
-}
-
-pub(super) fn current_pad_snapshot() -> PadSnapshot {
-    let Ok(state) = HUB.state.try_lock() else {
-        return PadSnapshot::default();
-    };
-    for i in [FALLBACK, 0, 1, 2, 3] {
-        if state.slots[i].connected
-            && let Some(r) = state.slots[i].history.back()
-            && let Value::Pad(p) = r.value
-            && (p.buttons != 0 || p.left_x != 0.0 || p.left_y != 0.0)
-        {
-            return PadSnapshot {
-                buttons: p.buttons,
-                left_x: p.left_x,
-                left_y: p.left_y,
-            };
-        }
-    }
-    PadSnapshot::default()
-}
-
-/// Runs the menu's actions from a title input poll once a player exists.
-/// Several title threads poll input. Leave jobs queued if another poll is
-/// already handling them, including when a game call polls input recursively.
-fn run_cheats() {
-    use victory_gpu::Job;
+/// Runs the runtime optimizer tick once a player exists in the supported title build.
+fn run_optimizer() {
     static RUNNING: Mutex<()> = Mutex::new(());
     let Ok(_running) = RUNNING.try_lock() else { return };
     let Some(base) = crate::runtime::main_image() else { return };
-    let mut jobs = victory_gpu::take_jobs();
-    if !jobs.iter().any(|j| matches!(j, Job::KeepMoney(_) | Job::SetMoney(_))) {
-        keep_money(base);
-    }
-    {
-        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((at, last)) = held.as_mut()
-            && last.elapsed() >= Duration::from_millis(500)
-        {
-            *last = Instant::now();
-            jobs.push(Job::Call(victory_gpu::SET_CLOCK, at.map(u64::from)));
-        }
-    }
-    if !fits_title(base) {
-        if !jobs.is_empty() {
-            tracing::warn!(count = jobs.len(), "mod menu jobs dropped: unsupported game build");
-        }
+    if !fits_title(base) || peek::<usize>(base + PLAYER).is_none_or(|p| p <= 0x10000) {
         return;
     }
-    if peek::<usize>(base + PLAYER).is_none_or(|p| p <= 0x10000) {
-        if !jobs.is_empty() {
-            tracing::warn!(count = jobs.len(), "mod menu jobs dropped: no player yet");
-        }
-        return;
-    }
-    super::trainer::tick(base);
-    if jobs.is_empty() {
-        return;
-    }
-    for job in jobs {
-        tracing::info!(?job, thread = ?std::thread::current().id(), "mod menu job");
-        match job {
-            Job::Call(at, [a, b, c]) => {
-                // SAFETY: one of the title's own handlers (cheats, clock, weather),
-                // each taking at most three integer arguments.
-                let f: extern "C" fn(u64, u64, u64) = unsafe { std::mem::transmute(base + at as usize) };
-                f(a, b, c);
-            }
-            // SAFETY: a title global the menu knows (weather state).
-            Job::Write(at, value) => unsafe { *((base + at as usize) as *mut u32) = value },
-            Job::SetMoney(n) => {
-                let cells = money(base);
-                if cells.is_empty() {
-                    tracing::warn!("mod menu: no cash cell found");
-                }
-                for (at, _) in cells {
-                    poke(at, n);
-                }
-            }
-            Job::KeepMoney(on) => {
-                let now = money(base).iter().map(|c| c.1).max().unwrap_or(0);
-                *MONEY_KEPT.lock().unwrap_or_else(PoisonError::into_inner) = on.then(|| (now, Instant::now()));
-            }
-            Job::StorySwitch(id) => request_story_switch(base, id),
-            Job::ClearClothes { tops_only } => super::trainer::clear_clothes(base, tops_only),
-            Job::Freeze(on) => {
-                // SAFETY: the title's clock, three integers.
-                let now = unsafe { *((base + CLOCK) as *const [u32; 3]) };
-                *HELD.lock().unwrap_or_else(PoisonError::into_inner) = on.then(|| (now, Instant::now()));
-            }
-            other => super::trainer::handle_job(base, other),
-        }
-    }
+    super::optimizer::tick(base);
 }
 
 extern "system" fn current_reading(
@@ -865,7 +666,7 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
-    run_cheats();
+    run_optimizer();
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {

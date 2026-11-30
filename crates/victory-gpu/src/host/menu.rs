@@ -149,7 +149,7 @@ fn write_preferences<'a>(
 }
 
 /// A setting the build reads at each use, changed in this run at once (the F1
-/// menu's live items, and the Swave mod menu's).
+/// menu's live items).
 pub(crate) fn set_live(var: &str, value: &str) {
     // SAFETY: the variables changed here are read by this build with
     // std::env::var at each use; Windows' environment block is locked by
@@ -168,11 +168,6 @@ pub(crate) fn set_live(var: &str, value: &str) {
         "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
         _ => {}
     }
-}
-
-/// Whether the FPS line and the stats panel are on now.
-pub(crate) fn shown_now() -> (bool, bool) {
-    (fps_line_on().load(Ordering::Relaxed), super::panel::shown().load(Ordering::Relaxed))
 }
 
 /// Whether a change of `item` shows at once. Frame generation does when this run started with
@@ -681,7 +676,7 @@ impl Menu {
                 }
             };
             let open = Self::open();
-            if vk == VK_INSERT && (self.trainer_unloaded || super::modmenu::attached()) {
+            if vk == VK_INSERT && self.trainer_unloaded {
                 continue;
             }
             if matches!(vk, VK_F1 | VK_INSERT) || (open && vk == VK_ESCAPE) {

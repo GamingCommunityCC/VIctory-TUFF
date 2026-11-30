@@ -177,31 +177,8 @@ pub(crate) fn shots() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
-/// A shot asked for once (the Swave mod menu): saved in [`asked_folder`].
-static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Asks for one shot of the next frame.
-pub(crate) fn ask_shot() {
-    ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Where asked-for shots go: `%USERPROFILE%\Pictures\Swave Mod Menu`.
-fn asked_folder() -> Option<&'static PathBuf> {
-    static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    FOLDER
-        .get_or_init(|| {
-            let folder = PathBuf::from(std::env::var_os("USERPROFILE")?).join("Pictures").join("Swave Mod Menu");
-            std::fs::create_dir_all(&folder).ok()?;
-            Some(folder)
-        })
-        .as_ref()
-}
-
-/// Whether this frame is the next shot of [`shots`] (or one asked for).
+/// Whether this frame is the next shot of [`shots`].
 pub(crate) fn shot_due() -> bool {
-    if ASKED.load(std::sync::atomic::Ordering::Relaxed) {
-        return true;
-    }
     if shots().is_none() {
         return false;
     }
@@ -222,8 +199,7 @@ pub(crate) fn shot_due() -> bool {
 
 /// Saves the read-back frame `buffer` as the next shot of [`shots`].
 pub(crate) fn save_shot(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
-    let asked = ASKED.swap(false, std::sync::atomic::Ordering::Relaxed);
-    let Some(folder) = (if asked { asked_folder() } else { shots() }) else { return };
+    let Some(folder) = shots() else { return };
     let f = footprint.Footprint;
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
